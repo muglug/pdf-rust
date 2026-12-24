@@ -29,6 +29,8 @@ impl Window {
     fn empty() -> Self {
         let rt = crate::viewer().headless_runtime((1100.0, 800.0), Env::default());
         let mut window = Self { rt };
+        // As on systems that do the coasting. The tests of our own turn it on.
+        window.rt.state.glides = false;
         window.frames(2);
         window
     }
@@ -1223,4 +1225,183 @@ fn scrolling_goes_on_during_a_bounce() {
     assert!(w.rt.state.thumbs_scroll[0] < -5.0);
     w.swipe(THUMBS, (0.0, -20.0), true);
     assert_eq!(w.rt.state.thumbs_scroll[0], 180.0);
+}
+
+/// A document scrolled by our own `glide`, as on macOS 27.
+fn gliding(name: &str) -> Window {
+    let mut w = Window::open(name);
+    w.rt.state.glides = true;
+    w
+}
+
+const OVER_PAGES: (f32, f32) = (500.0, 500.0);
+const OVER_PANEL: (f32, f32) = (80.0, 400.0);
+
+#[test]
+fn pages_coast_after_a_swipe() {
+    let mut w = gliding("tracemonkey.pdf");
+    w.swipe(OVER_PAGES, (0.0, -20.0), true);
+    // Swiped 200, and going on by itself.
+    let lifted = w.rt.state.offset[1];
+    assert!(lifted >= 200.0, "{lifted}");
+    w.frames(10);
+    let later = w.rt.state.offset[1];
+    assert!(later > lifted + 50.0, "{later}");
+    assert!(w.rt.state.glide.is_moving());
+    w.frames(180);
+    assert!(!w.rt.state.glide.is_moving());
+    let end = w.rt.state.offset[1];
+    assert!((320.0..480.0).contains(&end), "{end}");
+    w.frames(30);
+    assert_eq!(w.rt.state.offset[1], end);
+
+    // Fingers put down stop it, and so does a key.
+    w.swipe(OVER_PAGES, (0.0, -20.0), true);
+    w.frames(5);
+    w.swipe(OVER_PAGES, (0.0, 0.0), true);
+    let held = w.rt.state.offset;
+    w.frames(30);
+    assert_eq!(w.rt.state.offset, held);
+    w.swipe(OVER_PAGES, (0.0, -20.0), true);
+    w.frames(5);
+    w.key(Key::Home, Mods::default());
+    w.frames(30);
+    assert_eq!(w.rt.state.offset[1], 0.0);
+}
+
+#[test]
+fn a_long_coast_brings_the_pages_along() {
+    let mut w = gliding("freeculture.pdf");
+    w.swipe(OVER_PAGES, (0.0, -200.0), true);
+    let page = w.rt.state.current();
+    while w.rt.state.glide.is_moving() {
+        w.frames(1);
+        let s = &w.rt.state;
+        let open = w.doc();
+        let shown = [s.offset[0], s.offset[1], s.viewport[0], s.viewport[1]];
+        for page in open.layout.within(shown) {
+            assert!(open.mounted.contains(&page), "{page}");
+        }
+    }
+    assert!(w.rt.state.current() > page + 2);
+    assert_eq!(
+        w.rt.state.page_input.text,
+        w.rt.state.page_label(w.rt.state.current())
+    );
+}
+
+#[test]
+fn pages_stretch_and_spring_back() {
+    let mut w = gliding("tracemonkey.pdf");
+    let top = |w: &Window| {
+        let elements = w.rt.elements();
+        let page = elements.iter().find(|e| e.key.as_deref() == Some("page-0"));
+        page.unwrap().rect[1]
+    };
+    let rest = top(&w);
+    w.swipe(OVER_PAGES, (0.0, 40.0), false);
+    // 400 points give about 28.
+    let pulled = top(&w) - rest;
+    assert!((27.0..30.0).contains(&pulled), "{pulled}");
+    assert_eq!(w.rt.state.offset[1], 0.0);
+    assert_eq!(w.rt.state.current(), 0);
+    w.swipe(OVER_PAGES, (0.0, 0.0), true);
+    w.frames(60);
+    assert_eq!(top(&w), rest);
+
+    // During the bounce, a swipe back goes with the fingers and a wheel's notch scrolls.
+    w.swipe(OVER_PAGES, (0.0, 40.0), true);
+    w.frames(3);
+    w.swipe(OVER_PAGES, (0.0, -20.0), false);
+    let y = w.rt.state.offset[1];
+    assert!((150.0..200.0).contains(&y), "{y}");
+    w.key(Key::Home, Mods::default());
+    w.swipe(OVER_PAGES, (0.0, 40.0), true);
+    w.frames(4);
+    assert!(w.rt.state.glide.is_moving());
+    w.rt.wheel_event(WheelEvent::new(0.0, -100.0).at(OVER_PAGES.0, OVER_PAGES.1));
+    w.frames(60);
+    assert_eq!(w.rt.state.offset[1], 100.0);
+    assert_eq!(w.rt.state.glide.shift.get(), [0.0, 0.0]);
+
+    // With less motion asked for, they stop at the edge.
+    w.key(Key::Home, Mods::default());
+    w.rt.set_system_reduced_motion(true);
+    w.key(Key::Function(4), Mods::default());
+    w.swipe(OVER_PAGES, (0.0, 40.0), false);
+    assert_eq!(w.rt.state.glide.shift.get(), [0.0, 0.0]);
+}
+
+#[test]
+fn a_zoom_ends_a_coast() {
+    let mut w = gliding("tracemonkey.pdf");
+    w.swipe(OVER_PAGES, (0.0, -40.0), true);
+    w.frames(5);
+    assert!(w.rt.state.glide.is_moving());
+    w.command('=');
+    assert!(!w.rt.state.glide.is_active());
+}
+
+#[test]
+fn the_side_panel_coasts_and_stretches() {
+    let mut w = gliding("tracemonkey.pdf");
+    w.key(Key::Function(4), Mods::default());
+    w.frames(30);
+    let pages = w.rt.state.offset;
+    w.swipe(OVER_PANEL, (0.0, -20.0), true);
+    let lifted = w.rt.state.thumbs_scroll[0];
+    w.frames(120);
+    let end = w.rt.state.thumbs_scroll[0];
+    assert!(end > lifted + 80.0, "{lifted} {end}");
+    assert_eq!(w.rt.state.offset, pages);
+    w.swipe(OVER_PANEL, (0.0, 100.0), false);
+    assert_eq!(w.rt.state.thumbs_scroll[0], 0.0);
+    assert!(w.rt.state.side_glide.shift.get()[1] > 10.0);
+    w.swipe(OVER_PANEL, (0.0, 0.0), true);
+    w.frames(60);
+    assert_eq!(w.rt.state.side_glide.shift.get(), [0.0, 0.0]);
+}
+
+#[test]
+fn a_mouse_takes_over_from_a_coast() {
+    let mut w = gliding("tracemonkey.pdf");
+    let turn = WheelEvent::new(0.0, -100.0).at(OVER_PAGES.0, OVER_PAGES.1);
+    w.swipe(OVER_PAGES, (0.0, -40.0), true);
+    w.frames(5);
+    let y = w.rt.state.offset[1];
+    for _ in 0..3 {
+        w.rt.wheel_event(turn);
+        w.frames(1);
+    }
+    w.frames(60);
+    let turned = w.rt.state.offset[1] - y;
+    assert!((300.0..340.0).contains(&turned), "{turned}");
+
+    // A mouse that scrolls smoothly tells of no fingers.
+    let y = w.rt.state.offset[1];
+    for _ in 0..10 {
+        w.rt.wheel_event(
+            WheelEvent::new(0.0, -5.0)
+                .at(OVER_PAGES.0, OVER_PAGES.1)
+                .precise(true),
+        );
+        w.frames(1);
+    }
+    w.frames(60);
+    assert_eq!(w.rt.state.offset[1], y + 50.0);
+}
+
+#[test]
+fn a_swipe_goes_on_after_a_key() {
+    let mut w = gliding("tracemonkey.pdf");
+    w.swipe(OVER_PAGES, (0.0, -20.0), false);
+    w.key(Key::Home, Mods::default());
+    w.frames(30);
+    assert_eq!(w.rt.state.offset[1], 0.0);
+    for _ in 0..10 {
+        let event = WheelEvent::new(0.0, -20.0).at(OVER_PAGES.0, OVER_PAGES.1);
+        w.rt.wheel_event(event.phase(GesturePhase::Moved).precise(true));
+        w.frames(1);
+    }
+    assert_eq!(w.rt.state.offset[1], 200.0);
 }

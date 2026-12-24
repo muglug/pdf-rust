@@ -42,6 +42,7 @@ pub fn view(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
         force_colors(&mut k, &theme);
     }
     note_system_colors(s, contrast);
+    s.reduced_motion.set(cx.is_reduced_motion());
     // Every control can be reached with Tab, as in a browser.
     cx.web_focus();
     let mut layer = Vec::new();
@@ -579,6 +580,7 @@ fn pages(s: &Viewer, k: &Kit) -> El {
     let mut sheet = el()
         .key(SHEET)
         .size(w, h)
+        .live_offset(&s.glide.shift)
         .selection_group(true)
         .caret_browsing(s.caret && s.presenting.is_none())
         .caret_on_pointer_focus()
@@ -628,10 +630,7 @@ fn pages(s: &Viewer, k: &Kit) -> El {
     if let Some(lang) = open.lang.as_deref() {
         area = area.lang(lang);
     }
-    let begin = |s: &mut Viewer, e: WheelEvent, tx: &mut Tx| {
-        s.swipe_begins(&e, tx);
-        false
-    };
+    let begin = |s: &mut Viewer, e: WheelEvent, tx: &mut Tx| s.wheel_over_pages(&e, tx);
     if s.presenting.is_some() {
         area.on_press(|s: &mut Viewer, tx: &mut Tx| {
             let by = if tx.mods().shift { -1 } else { 1 };

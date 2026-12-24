@@ -4,7 +4,7 @@ use pdf_core::{Action, OutlineItem};
 use rune::{Cursor, El, Phase, ScrollSpec, Span, Tx, col, el, icon, rich, row, text};
 use rune_kit::{Button, ButtonVariant, Checkbox, IconButton, IconButtonVariant, Kit};
 
-use crate::app::{OUTLINE, Open, Panel, THUMB_WIDTH, THUMBS, Viewer};
+use crate::app::{ATTACHMENTS, LAYERS, OUTLINE, Open, Panel, THUMB_WIDTH, THUMBS, Viewer};
 use crate::icons;
 use crate::view::THUMB_CELL;
 
@@ -56,7 +56,7 @@ pub fn view(s: &Viewer, open: &Open, panel: Panel, k: &Kit) -> El {
     let body = match panel {
         Panel::Thumbnails => thumbnails(s, open, k),
         Panel::Outline => outline(s, open, k),
-        Panel::Attachments => attachments(open, k),
+        Panel::Attachments => attachments(s, open, k),
         Panel::Layers => layers(s, open, k),
     };
     let edge = el()
@@ -157,15 +157,15 @@ fn thumbnails(s: &Viewer, open: &Open, k: &Kit) -> El {
         }
         sheet = sheet.child(line);
     }
-    el().key(THUMBS)
-        .w_full()
-        .scroll(ScrollSpec::default())
+    list(s, el().key(THUMBS).w_full(), THUMBS, sheet)
         .on_scroll_offset_state(|s: &mut Viewer, at, tx| s.thumbs_scrolled(at, tx))
-        .on_wheel(|s: &mut Viewer, e, tx| {
-            s.thumbs_swipe_begins(&e, tx);
-            false
-        })
-        .child(sheet)
+}
+
+/// Makes `area` a scrolling list with `sheet` in it.
+fn list(s: &Viewer, area: El, key: &'static str, sheet: El) -> El {
+    area.scroll(ScrollSpec::default())
+        .on_wheel(move |s: &mut Viewer, e, tx| s.wheel_over_side(key, &e, tx))
+        .child(sheet.live_offset(&s.side_glide.shift))
 }
 
 fn thumbnail(s: &Viewer, open: &Open, page: usize, height: f32, k: &Kit) -> El {
@@ -280,15 +280,16 @@ fn outline(s: &Viewer, open: &Open, k: &Kit) -> El {
                 .map(|(i, r)| outline_row(open, r, k).absolute(0.0, i as f32 * ROW)),
         );
     col().key("outline-panel").w_full().child(bar).child(
-        el().key(OUTLINE)
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .on_scroll_offset_state(|s: &mut Viewer, at, _| {
-                s.outline_scroll = [at.offset[1], at.viewport[1]];
-            })
-            .child(sheet),
+        list(
+            s,
+            el().key(OUTLINE).w_full().grow(1.0).min_h(0.0),
+            OUTLINE,
+            sheet,
+        )
+        .on_scroll_offset_state(|s: &mut Viewer, at, _| {
+            s.side_scrolled(at);
+            s.outline_scroll = [at.offset[1], at.viewport[1]];
+        }),
     )
 }
 
@@ -368,7 +369,7 @@ fn outline_row(open: &Open, row_: &OutlineRow<'_>, k: &Kit) -> El {
     line
 }
 
-fn attachments(open: &Open, k: &Kit) -> El {
+fn attachments(s: &Viewer, open: &Open, k: &Kit) -> El {
     let rows = open.attachments.iter().enumerate().map(|(i, file)| {
         let mut line = col()
             .key(format!("attachment-{i}"))
@@ -399,11 +400,9 @@ fn attachments(open: &Open, k: &Kit) -> El {
         }
         line
     });
-    col()
-        .key("attachments")
-        .w_full()
-        .scroll(ScrollSpec::default())
-        .children(rows)
+    let sheet = col().key("attachment-sheet").w_full().children(rows);
+    list(s, col().key(ATTACHMENTS).w_full(), ATTACHMENTS, sheet)
+        .on_scroll_offset_state(|s: &mut Viewer, at, _| s.side_scrolled(at))
 }
 
 fn layers(s: &Viewer, open: &Open, k: &Kit) -> El {
@@ -440,10 +439,11 @@ fn layers(s: &Viewer, open: &Open, k: &Kit) -> El {
         .on_press(|s: &mut Viewer| s.reset_layers())
         .build(k)
         .key("layers-reset");
-    col()
-        .key("layers")
+    let sheet = col()
+        .key("layer-sheet")
         .w_full()
-        .scroll(ScrollSpec::default())
         .child(row().px(8.0).child(reset))
-        .children(rows)
+        .children(rows);
+    list(s, col().key(LAYERS).w_full(), LAYERS, sheet)
+        .on_scroll_offset_state(|s: &mut Viewer, at, _| s.side_scrolled(at))
 }

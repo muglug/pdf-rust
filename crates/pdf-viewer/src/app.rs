@@ -13,12 +13,13 @@ use pdf_core::{
     SidebarMode,
 };
 use rune::{
-    FileDialogOptions, LiveRegion, Pixels, PointerMode, PositionedText, ScrollPos, TextEdit, Tx,
-    WakeKey, Waker, WheelEvent,
+    FileDialogOptions, GesturePhase, LiveRegion, Pixels, PointerMode, PositionedText, ScrollPos,
+    ScrollSource, TextEdit, Tx, WakeKey, Waker, WheelEvent,
 };
 
 use crate::access;
 use crate::find::{Find, Found};
+use crate::glide::{self, Glide};
 use crate::layout::{
     CSS_UNITS, Layout, MAX_ZOOM, MIN_ZOOM, Scroll, Spread, Zoom, overlap, step_zoom,
 };
@@ -54,6 +55,8 @@ const SEARCH_AHEAD: usize = 32;
 pub const THUMB_WIDTH: f32 = 126.0;
 pub const THUMBS: &str = "thumbs";
 pub const OUTLINE: &str = "outline";
+pub const ATTACHMENTS: &str = "attachments";
+pub const LAYERS: &str = "layers";
 
 /// A page that takes longer than this to draw isn't drawn again at each step of zooming, only
 /// once that has [settled](SETTLE).
@@ -77,6 +80,18 @@ pub enum Panel {
     Outline,
     Attachments,
     Layers,
+}
+
+impl Panel {
+    /// The key of what scrolls in it.
+    pub fn list(self) -> &'static str {
+        match self {
+            Self::Thumbnails => THUMBS,
+            Self::Outline => OUTLINE,
+            Self::Attachments => ATTACHMENTS,
+            Self::Layers => LAYERS,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,6 +173,14 @@ pub struct Viewer {
     pub thumbs_scroll: [f32; 2],
     /// Offset and height of the outline.
     pub outline_scroll: [f32; 2],
+    /// Whether to scroll by trackpad ourselves, as the system no longer does its part.
+    pub glides: bool,
+    pub glide: Glide,
+    /// That of the list in the side panel, and where that list is.
+    pub side_glide: Glide,
+    side_at: ScrollPos,
+    /// Noted by the view, which is what can ask for it.
+    pub reduced_motion: Cell<bool>,
     /// Bring the current page's thumbnail into view once the size of the list is known.
     follow_thumbs: bool,
 }
@@ -287,6 +310,51 @@ pub struct Place {
     pub y: f32,
 }
 
+/// Moves `glide` by an event, over an area at an offset out of its most, of some size. Returns
+/// whether the event was a trackpad's.
+fn follow(
+    glide: &mut Glide,
+    e: &WheelEvent,
+    (offset, max, view): ([f32; 2], [f32; 2], [f32; 2]),
+    tx: &mut Tx,
+) -> bool {
+    let is_wheel = !e.precise || e.touch;
+    if is_wheel && glide.is_moving() {
+        // The scroll that the last frame asked for would undo one that Rune begins now.
+        glide.stop();
+        let turned = !e.touch && !e.mods.shift;
+        if turned {
+            glide.nudge([e.dx, e.dy]);
+        }
+        return turned;
+    }
+    let time = e.time.unwrap_or_else(|| tx.clock());
+    if e.phase == GesturePhase::Began && !is_wheel
+        // Something else, as a key, scrolled in the middle of a swipe.
+        || glide.fingers && !glide.is_active()
+    {
+        glide.begin(offset, max, view, time);
+    }
+    if is_wheel || !glide.fingers {
+        // Some mice are as precise, but don't tell of fingers.
+        glide.stop();
+        return false;
+    }
+    if e.dx != 0.0 || e.dy != 0.0 {
+        glide.drag([e.dx, e.dy], time);
+    }
+    if e.phase == GesturePhase::Ended {
+        if e.cancelled {
+            glide.rest();
+        }
+        glide.lift(time, tx.clock());
+        if glide.is_moving() {
+            tx.wake_after(Duration::ZERO);
+        }
+    }
+    true
+}
+
 /// Whether fingers moving by `delta` bring back what is stretched past `0..=end`. The notches of a
 /// mouse wheel end a bounce by themselves.
 fn returns(offset: f32, end: f32, delta: f32, e: &WheelEvent) -> bool {
@@ -342,6 +410,11 @@ impl Viewer {
             thumbs_in_view: Vec::new(),
             thumbs_scroll: [0.0; 2],
             outline_scroll: [0.0; 2],
+            glides: glide::is_needed(),
+            glide: Glide::new(),
+            side_glide: Glide::new(),
+            side_at: ScrollPos::default(),
+            reduced_motion: Cell::new(false),
             follow_thumbs: false,
         }
     }
@@ -470,6 +543,8 @@ impl Viewer {
         self.find.clear_results();
         self.thumbs_in_view.clear();
         self.outline_scroll = [0.0; 2];
+        self.glide.stop();
+        self.side_glide.stop();
         self.ticket = self.next_ticket();
         self.pool
             .set_document(self.ticket, doc.clone(), shown.clone());
@@ -570,6 +645,7 @@ impl Viewer {
     pub fn show_panel(&mut self, panel: Option<Panel>) {
         self.panel = panel;
         self.follow_thumbs = true;
+        self.side_glide.stop();
     }
 
     fn go_to_start(&mut self, tx: &mut Tx) {
@@ -781,7 +857,12 @@ impl Viewer {
     }
 
     /// Scrolls the pages. Returns whether anything else on screen has to change.
-    pub fn scroll_to(&mut self, [x, y]: [f32; 2], tx: &mut Tx) -> bool {
+    pub fn scroll_to(&mut self, to: [f32; 2], tx: &mut Tx) -> bool {
+        self.glide.stop();
+        self.move_to(to, tx)
+    }
+
+    fn move_to(&mut self, [x, y]: [f32; 2], tx: &mut Tx) -> bool {
         let Some(open) = &self.doc else { return false };
         let limit = |v: f32, size: f32, view: f32| v.clamp(0.0, (size - view).max(0.0));
         self.offset = [
@@ -797,6 +878,77 @@ impl Viewer {
         if !self.scroll_to(to, tx) {
             tx.live_only();
         }
+    }
+
+    /// Scrolls the pages by trackpad. Returns whether that is done, or left to Rune.
+    pub fn wheel_over_pages(&mut self, e: &WheelEvent, tx: &mut Tx) -> bool {
+        if !self.glides {
+            self.swipe_begins(e, tx);
+            return false;
+        }
+        let Some(open) = &self.doc else { return false };
+        let [w, h] = open.layout.size;
+        let max = [w - self.viewport[0], h - self.viewport[1]];
+        self.glide.bounces = !self.reduced_motion.get();
+        let taken = follow(&mut self.glide, e, (self.offset, max, self.viewport), tx);
+        if !taken || !self.move_to(self.glide.offset(), tx) {
+            tx.live_only();
+        }
+        taken
+    }
+
+    /// The same for the list in the side panel.
+    pub fn wheel_over_side(&mut self, key: &'static str, e: &WheelEvent, tx: &mut Tx) -> bool {
+        if !self.glides {
+            if key == THUMBS {
+                self.thumbs_swipe_begins(e, tx);
+            }
+            return false;
+        }
+        let at = &self.side_at;
+        self.side_glide.bounces = !self.reduced_motion.get();
+        let place = (at.offset, at.max, at.viewport);
+        let taken = follow(&mut self.side_glide, e, place, tx);
+        if taken {
+            tx.scroll_to_instant(key, 0.0, self.side_glide.offset()[1]);
+        }
+        tx.live_only();
+        taken
+    }
+
+    /// The list in the side panel scrolled or changed size.
+    pub fn side_scrolled(&mut self, at: ScrollPos) {
+        if at.source == ScrollSource::Direct {
+            self.side_glide.stop();
+        }
+        self.side_at = at;
+    }
+
+    /// Moves on what coasts or springs back. Returns whether anything else has to change.
+    fn step_glides(&mut self, tx: &mut Tx) -> bool {
+        let now = tx.clock();
+        let mut changed = false;
+        if self.glide.is_moving() {
+            self.glide.step(now);
+            // Asking for the same place again would undo a scroll that has just begun.
+            if self.glide.offset() != self.offset {
+                changed = self.move_to(self.glide.offset(), tx);
+            }
+        }
+        if self.side_glide.is_moving() {
+            let from = self.side_glide.offset();
+            self.side_glide.step(now);
+            let to = self.side_glide.offset();
+            if let Some(panel) = self.panel
+                && to != from
+            {
+                tx.scroll_to_instant(panel.list(), 0.0, to[1]);
+            }
+        }
+        if self.glide.is_moving() || self.side_glide.is_moving() {
+            tx.wake_after(Duration::ZERO);
+        }
+        changed
     }
 
     /// Hears how each swipe over the pages begins. Rune would have one that starts during a bounce
@@ -835,9 +987,12 @@ impl Viewer {
             }
             return;
         }
-        if self.offset == at.offset {
+        // This tells of the last frame, which the glide is already past.
+        let glides = self.glide.is_active() && at.source != ScrollSource::Direct;
+        if self.offset == at.offset || glides {
             return tx.live_only();
         }
+        self.glide.stop();
         self.offset = at.offset;
         if !self.refresh(tx) {
             tx.live_only();
@@ -962,6 +1117,7 @@ impl Viewer {
         };
         let to = to.clamp(0.0, (rows.total - height).max(0.0));
         self.thumbs_scroll[0] = to;
+        self.side_glide.stop();
         tx.scroll_to_instant(THUMBS, 0.0, to);
     }
 
@@ -979,6 +1135,7 @@ impl Viewer {
 
     /// The thumbnail list scrolled or changed size.
     pub fn thumbs_scrolled(&mut self, at: ScrollPos, tx: &mut Tx) {
+        self.side_scrolled(at);
         self.thumbs_scroll = [at.offset[1], at.viewport[1]];
         if std::mem::take(&mut self.follow_thumbs) {
             self.follow_thumb(tx);
@@ -1193,6 +1350,7 @@ impl Viewer {
         } else {
             self.note_waiting(tx)
         };
+        changed |= self.step_glides(tx);
         self.hide_pointer(tx);
         if self.save_at.is_some_and(|at| at <= Instant::now()) {
             self.save_place();
@@ -1950,6 +2108,7 @@ impl Viewer {
         let [top, height] = self.outline_scroll;
         let y = row.unwrap_or(0) as f32 * sidebar::ROW;
         if y < top || y + sidebar::ROW > top + height {
+            self.side_glide.stop();
             tx.scroll_to_instant(OUTLINE, 0.0, (y - height / 3.0).max(0.0));
         }
     }

@@ -4,6 +4,7 @@ mod access;
 mod app;
 mod dialogs;
 mod find;
+mod glide;
 mod icons;
 mod layout;
 mod menus;
@@ -47,7 +48,8 @@ fn viewer() -> App<Viewer> {
             }
         });
     // Rune leaves the bounce at the ends of a scroll area off on macOS, where every browser and
-    // so pdf.js has it. Elsewhere its defaults already follow the platform.
+    // so pdf.js has it. Elsewhere its defaults already follow the platform. From macOS 27 on,
+    // `glide` takes over from it.
     if cfg!(target_os = "macos") {
         app = app.trackpad_momentum(true);
     }
