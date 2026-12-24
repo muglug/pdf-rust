@@ -14,7 +14,7 @@ use pdf_core::{
 };
 use rune::{
     FileDialogOptions, GesturePhase, LiveRegion, Pixels, PointerMode, PositionedText, ScrollPos,
-    ScrollSource, TextEdit, Tx, WakeKey, Waker, WheelEvent,
+    ScrollSource, SystemContrast, TextEdit, Tx, WakeKey, Waker, WheelEvent,
 };
 
 use crate::access;
@@ -181,6 +181,10 @@ pub struct Viewer {
     side_at: ScrollPos,
     /// Noted by the view, which is what can ask for it.
     pub reduced_motion: Cell<bool>,
+    /// The room to leave for a vertical scroll bar. None if they show only while scrolling, which
+    /// they do over the content.
+    pub bar_room: Cell<f32>,
+    pub contrast: Cell<Option<SystemContrast>>,
     /// Bring the current page's thumbnail into view once the size of the list is known.
     follow_thumbs: bool,
 }
@@ -425,6 +429,8 @@ impl Viewer {
             side_glide: Glide::new(),
             side_at: ScrollPos::default(),
             reduced_motion: Cell::new(false),
+            bar_room: Cell::new(0.0),
+            contrast: Cell::new(None),
             follow_thumbs: false,
         }
     }

@@ -9,7 +9,8 @@ use rune::{
     text_input,
 };
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Select, TextInput,
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, ScrollBar,
+    ScrollBarStyle, Select, TextInput,
 };
 
 use crate::access::{self, Control, Node, Role};
@@ -43,6 +44,12 @@ pub fn view(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
     }
     note_system_colors(s, contrast);
     s.reduced_motion.set(cx.is_reduced_motion());
+    s.contrast.set(contrast);
+    s.bar_room.set(if cx.overlay_scroll_bars() {
+        0.0
+    } else {
+        bar_look(s, &k).strip()
+    });
     // Every control can be reached with Tab, as in a browser.
     cx.web_focus();
     let mut layer = Vec::new();
@@ -644,10 +651,36 @@ fn pages(s: &Viewer, k: &Kit) -> El {
             s.wheel_turns(&e, tx);
             true
         })
-    } else if s.hand_tool {
-        area.cursor(Cursor::Grab).on_drag(pan).on_wheel(begin)
     } else {
+        if s.hand_tool {
+            area = area.cursor(Cursor::Grab).on_drag(pan);
+        }
+        let room = s.bar_room.get();
+        // The one below stays over the pages: making room for it would change how they fit, and
+        // so whether it's needed.
         area.on_wheel(begin)
+            .scroll_bars_xy_styled(bar_style(s, k), bar_look(s, k).horizontal())
+            .pr(room)
+    }
+}
+
+fn bar_look(s: &Viewer, k: &Kit) -> ScrollBarStyle {
+    // These greys show on white pages as well as on what is around them, light or dark.
+    ScrollBarStyle::from_kit(k)
+        .thumb(Color::srgb_u8(132, 132, 136))
+        .thumb_hover(Color::srgb_u8(110, 110, 115))
+        .width(8.0)
+        .system_contrast(s.contrast.get())
+}
+
+/// How a vertical scroll bar looks. Where the system always shows them, they are beside what they
+/// scroll, in the room of `Viewer::bar_room`.
+pub fn bar_style(s: &Viewer, k: &Kit) -> ScrollBarStyle {
+    let bar = bar_look(s, k);
+    if s.bar_room.get() > 0.0 {
+        bar.gutter()
+    } else {
+        bar
     }
 }
 
