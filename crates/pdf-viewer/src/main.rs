@@ -37,7 +37,7 @@ fn viewer() -> App<Viewer> {
         on_key: Some(view::on_key),
         ..AppSpec::new("PDF Viewer", (1100.0, 800.0), Viewer::new, view::view)
     };
-    let app = App::new(spec)
+    let mut app = App::new(spec)
         .on_key_capture(view::on_key_capture)
         .on_close(|s, _| s.save_place())
         .on_quit(|s, _| s.save_place())
@@ -46,5 +46,10 @@ fn viewer() -> App<Viewer> {
                 s.open_path(file);
             }
         });
+    // Rune leaves the bounce at the ends of a scroll area off on macOS, where every browser and
+    // so pdf.js has it. Elsewhere its defaults already follow the platform.
+    if cfg!(target_os = "macos") {
+        app = app.trackpad_momentum(true);
+    }
     menus::install(app)
 }

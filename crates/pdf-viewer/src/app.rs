@@ -287,6 +287,14 @@ pub struct Place {
     pub y: f32,
 }
 
+/// Whether fingers moving by `delta` bring back what is stretched past `0..=end`. The notches of a
+/// mouse wheel end a bounce by themselves.
+fn returns(offset: f32, end: f32, delta: f32, e: &WheelEvent) -> bool {
+    e.precise
+        && !e.momentum
+        && (offset < 0.0 && delta < 0.0 || offset > end.max(0.0) && delta > 0.0)
+}
+
 impl Viewer {
     pub fn new() -> Self {
         let (send, inbox) = channel();
@@ -791,6 +799,21 @@ impl Viewer {
         }
     }
 
+    /// Hears how each swipe over the pages begins. Rune would have one that starts during a bounce
+    /// first undo the stretch, at twenty times its length, before anything scrolls. One that heads
+    /// back into the document ends the bounce instead.
+    pub fn swipe_begins(&mut self, e: &WheelEvent, tx: &mut Tx) {
+        let Some(open) = &self.doc else { return };
+        let [w, h] = open.layout.size;
+        if returns(self.offset[0], w - self.viewport[0], e.dx, e)
+            || returns(self.offset[1], h - self.viewport[1], e.dy, e)
+        {
+            self.scroll_by_hand(self.offset, tx);
+        } else {
+            tx.live_only();
+        }
+    }
+
     /// The scrolled area moved or changed size.
     pub fn on_scroll(&mut self, at: ScrollPos, tx: &mut Tx) {
         self.device_scale = tx.scale();
@@ -940,6 +963,18 @@ impl Viewer {
         let to = to.clamp(0.0, (rows.total - height).max(0.0));
         self.thumbs_scroll[0] = to;
         tx.scroll_to_instant(THUMBS, 0.0, to);
+    }
+
+    /// As [`Self::swipe_begins`], over the thumbnails.
+    pub fn thumbs_swipe_begins(&mut self, e: &WheelEvent, tx: &mut Tx) {
+        let Some(open) = &self.doc else { return };
+        let [top, height] = self.thumbs_scroll;
+        let end = (sidebar::ThumbRows::new(self, open).total - height).max(0.0);
+        if returns(top, end, e.dy, e) {
+            self.thumbs_scroll[0] = top.clamp(0.0, end);
+            tx.scroll_to_instant(THUMBS, 0.0, self.thumbs_scroll[0]);
+        }
+        tx.live_only();
     }
 
     /// The thumbnail list scrolled or changed size.

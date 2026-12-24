@@ -4,8 +4,9 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use pdf_core::{Action, FieldKind, NamedAction, Rotation};
 use rune::{
-    Color, Cursor, Cx, Drag, El, Key, LiveRegion, Phase, Shortcut, SystemContrast, TextStyle, Tx,
-    col, el, oklcha, positioned_text, row, text, text_input,
+    Color, Cursor, Cx, Drag, El, Key, LiveRegion, OverscrollBehavior, Phase, Shortcut,
+    SystemContrast, TextStyle, Tx, WheelEvent, col, el, oklcha, positioned_text, row, text,
+    text_input,
 };
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Select, TextInput,
@@ -592,6 +593,12 @@ fn pages(s: &Viewer, k: &Kit) -> El {
         .w_full()
         .h_full()
         .scroll_xy()
+        // Without this, Rune ignores a sideways pull that starts at the edge of a page.
+        .overscroll_behavior_x(if w > s.viewport[0] + 0.5 {
+            OverscrollBehavior::Contain
+        } else {
+            OverscrollBehavior::Auto
+        })
         .label("Document")
         .on_scroll_offset_state(|s: &mut Viewer, at, tx| s.on_scroll(at, tx))
         .on_magnify(|s: &mut Viewer, e, tx| {
@@ -621,6 +628,10 @@ fn pages(s: &Viewer, k: &Kit) -> El {
     if let Some(lang) = open.lang.as_deref() {
         area = area.lang(lang);
     }
+    let begin = |s: &mut Viewer, e: WheelEvent, tx: &mut Tx| {
+        s.swipe_begins(&e, tx);
+        false
+    };
     if s.presenting.is_some() {
         area.on_press(|s: &mut Viewer, tx: &mut Tx| {
             let by = if tx.mods().shift { -1 } else { 1 };
@@ -635,9 +646,9 @@ fn pages(s: &Viewer, k: &Kit) -> El {
             true
         })
     } else if s.hand_tool {
-        area.cursor(Cursor::Grab).on_drag(pan)
+        area.cursor(Cursor::Grab).on_drag(pan).on_wheel(begin)
     } else {
-        area
+        area.on_wheel(begin)
     }
 }
 

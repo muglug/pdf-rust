@@ -7,14 +7,16 @@ use std::time::{Duration, Instant};
 
 use pdf_core::Rotation;
 use rune::a11y::Role;
-use rune::{Color, Env, Key, KeyEvent, Mods, PhysicalInput, Runtime, SystemContrast, WheelEvent};
+use rune::{
+    Color, Env, GesturePhase, Key, KeyEvent, Mods, PhysicalInput, Runtime, SystemContrast,
+    WheelEvent,
+};
 
 use crate::app::{ColorChoice, FIND_INPUT, Open, PAGE_INPUT, Panel, Viewer};
 use crate::layout::{Scroll, Spread, Zoom};
 
 struct Window {
     rt: Runtime<Viewer>,
-    time: f64,
 }
 
 fn pdf(name: &str) -> PathBuf {
@@ -26,7 +28,7 @@ fn pdf(name: &str) -> PathBuf {
 impl Window {
     fn empty() -> Self {
         let rt = crate::viewer().headless_runtime((1100.0, 800.0), Env::default());
-        let mut window = Self { rt, time: 0.0 };
+        let mut window = Self { rt };
         window.frames(2);
         window
     }
@@ -46,8 +48,7 @@ impl Window {
 
     fn frames(&mut self, count: usize) {
         for _ in 0..count {
-            self.time += 1.0 / 60.0;
-            self.rt.frame(self.time);
+            self.rt.frame(1.0 / 60.0);
         }
     }
 
@@ -191,6 +192,22 @@ impl Window {
         node.and_then(|(_, n)| n.label())
             .unwrap_or_default()
             .to_owned()
+    }
+
+    /// Two fingers on a trackpad: they land, move by `by` ten times and, if `lift`, let go.
+    fn swipe(&mut self, at: (f32, f32), by: (f32, f32), lift: bool) {
+        // As the macOS window does for a trackpad; a headless one has no host to say so.
+        self.rt.set_trackpad_momentum(true);
+        self.rt.core_mut().set_host_trackpad_momentum(true);
+        self.rt.pointer_move(at.0, at.1);
+        let moves = std::iter::repeat_n((by, GesturePhase::Moved), 10);
+        let landing = std::iter::once(((0.0, 0.0), GesturePhase::Began));
+        let lifting = lift.then_some(((0.0, 0.0), GesturePhase::Ended));
+        for ((dx, dy), phase) in landing.chain(moves).chain(lifting) {
+            let event = WheelEvent::new(dx, dy).at(at.0, at.1);
+            self.rt.wheel_event(event.phase(phase).precise(true));
+            self.frames(1);
+        }
     }
 
     fn doc(&self) -> &Open {
@@ -1115,4 +1132,95 @@ fn a_page_that_cannot_be_drawn_says_so_once() {
     w.rt.state.drawing_failed(0);
     w.frames(2);
     assert!(!w.has("notice"));
+}
+
+#[test]
+fn a_trackpad_bounces_at_the_ends_of_a_document() {
+    const MIDDLE: (f32, f32) = (500.0, 500.0);
+    let mut w = Window::open("tracemonkey.pdf");
+    // The app asks for it itself on macOS.
+    assert_eq!(w.rt.trackpad_momentum(), cfg!(target_os = "macos"));
+
+    w.swipe(MIDDLE, (0.0, 40.0), false);
+    let y = w.rt.state.offset[1];
+    assert!((-40.0..-5.0).contains(&y), "{y}");
+    assert_eq!(w.rt.state.current(), 0);
+    w.swipe(MIDDLE, (0.0, 0.0), true);
+    w.frames(90);
+    assert_eq!(w.rt.state.offset[1], 0.0);
+
+    // Nothing to scroll across, so nothing to stretch.
+    let x = w.rt.state.offset[0];
+    w.swipe(MIDDLE, (40.0, 0.0), false);
+    assert_eq!(w.rt.state.offset[0], x);
+    w.swipe(MIDDLE, (0.0, 0.0), true);
+
+    for _ in 0..10 {
+        w.command('=');
+    }
+    w.frames(20);
+    let edge = w.doc().layout.size[0] - w.rt.state.viewport[0];
+    assert!(edge > 100.0, "{edge}");
+    while w.rt.state.offset[0] < edge - 0.5 {
+        let x = w.rt.state.offset[0];
+        w.swipe(MIDDLE, (-40.0, 0.0), true);
+        w.frames(90);
+        assert!(w.rt.state.offset[0] > x, "stuck at {x} of {edge}");
+    }
+    w.swipe(MIDDLE, (-40.0, 0.0), false);
+    let x = w.rt.state.offset[0];
+    assert!((edge + 5.0..edge + 40.0).contains(&x), "{x} {edge}");
+    w.swipe(MIDDLE, (0.0, 0.0), true);
+    w.frames(90);
+    let x = w.rt.state.offset[0];
+    assert!((x - edge).abs() < 0.5, "{x} {edge}");
+}
+
+#[test]
+fn a_presentation_does_not_bounce() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.present();
+    w.frames(20);
+    assert!(w.rt.state.presenting.is_some());
+    let offset = w.rt.state.offset;
+    w.swipe((500.0, 500.0), (0.0, 40.0), false);
+    assert_eq!(w.rt.state.offset, offset);
+}
+
+#[test]
+fn scrolling_goes_on_during_a_bounce() {
+    const MIDDLE: (f32, f32) = (500.0, 500.0);
+    let bouncing = || {
+        let mut w = Window::open("tracemonkey.pdf");
+        w.swipe(MIDDLE, (0.0, 40.0), true);
+        w.frames(3);
+        let y = w.rt.state.offset[1];
+        assert!(y < -5.0, "{y}");
+        w
+    };
+    // All but the move that ends the bounce scrolls.
+    let mut w = bouncing();
+    w.swipe(MIDDLE, (0.0, -20.0), true);
+    assert_eq!(w.rt.state.offset[1], 180.0);
+
+    let mut w = bouncing();
+    w.rt.wheel_event(WheelEvent::new(0.0, -100.0).at(MIDDLE.0, MIDDLE.1));
+    w.frames(60);
+    assert_eq!(w.rt.state.offset[1], 100.0);
+
+    // Pulled further instead, it stretches further.
+    let mut w = bouncing();
+    let y = w.rt.state.offset[1];
+    w.swipe(MIDDLE, (0.0, 20.0), false);
+    assert!(w.rt.state.offset[1] < y);
+
+    const THUMBS: (f32, f32) = (80.0, 400.0);
+    let mut w = Window::open("tracemonkey.pdf");
+    w.key(Key::Function(4), Mods::default());
+    w.frames(30);
+    w.swipe(THUMBS, (0.0, 40.0), true);
+    w.frames(3);
+    assert!(w.rt.state.thumbs_scroll[0] < -5.0);
+    w.swipe(THUMBS, (0.0, -20.0), true);
+    assert_eq!(w.rt.state.thumbs_scroll[0], 180.0);
 }

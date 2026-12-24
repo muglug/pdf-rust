@@ -161,6 +161,10 @@ fn thumbnails(s: &Viewer, open: &Open, k: &Kit) -> El {
         .w_full()
         .scroll(ScrollSpec::default())
         .on_scroll_offset_state(|s: &mut Viewer, at, tx| s.thumbs_scrolled(at, tx))
+        .on_wheel(|s: &mut Viewer, e, tx| {
+            s.thumbs_swipe_begins(&e, tx);
+            false
+        })
         .child(sheet)
 }
 
