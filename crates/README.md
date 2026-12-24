@@ -8,6 +8,16 @@ A read-only port of the PDF.js viewer to Rust, as a native app on the
 cargo run --release -p pdf-viewer -- file.pdf
 ```
 
+Files also open from the Open button or File menu, or when dropped on the window.
+
+To have Finder and other programs open PDFs with it, make an app of it with Rune's own tool. It lands
+in `target/bundle`:
+
+```bash
+cargo install --git https://github.com/anomalyco/rune --rev fe9b5cfd5409a32d66958d3ecad4645197ae2c75 rune-cli
+rune bundle -p pdf-viewer --format app
+```
+
 - `pdf-core`: everything about documents, without a UI. Drawing, text with the place of each
   character, search, outline, links, attachments, layers, page labels.
 - `pdf-viewer`: the app, which replaces `web/`.

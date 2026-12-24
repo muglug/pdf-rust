@@ -11,3 +11,12 @@ chrono.workspace = true
 pdf-core.workspace = true
 rune.workspace = true
 rune-kit.workspace = true
+
+# For `rune bundle`, which makes an app that the system can open PDFs with.
+[package.metadata.rune.bundle]
+name = "PDF Viewer"
+id = "io.github.muglug.pdf-rust"
+icon = "icon/icon.icns"
+# Without the type's identifier, which Rune would have the app define rather than use.
+file_types = ["pdf:application/pdf"]
+category = "public.app-category.productivity"

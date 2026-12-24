@@ -4,9 +4,9 @@ use std::f32::consts::{FRAC_PI_2, PI};
 
 use pdf_core::{Action, FieldKind, NamedAction, Rotation};
 use rune::{
-    Color, Cursor, Cx, Drag, El, Key, LiveRegion, OverscrollBehavior, Phase, Shortcut,
-    SystemContrast, TextStyle, Tx, WheelEvent, col, el, oklcha, positioned_text, row, text,
-    text_input,
+    ChromeInsets, Color, Cursor, Cx, Drag, El, Key, LiveRegion, OverscrollBehavior, Phase,
+    Shortcut, SystemContrast, TextStyle, Tx, WheelEvent, col, el, oklcha, positioned_text, row,
+    text, text_input,
 };
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Select, TextInput,
@@ -33,6 +33,9 @@ fn match_color(current: bool) -> Color {
     }
 }
 
+/// The height of the toolbar.
+pub const TOOLBAR: f32 = 44.0;
+
 pub fn view(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
     let mut k = Kit::neutral(cx.system_dark());
     if cx.system_increased_contrast() {
@@ -57,7 +60,7 @@ pub fn view(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
     if s.presenting.is_some() {
         root = root.fill(Color::srgb_u8(0, 0, 0)).child(pages(s, &k));
     } else {
-        root = root.child(toolbar(s, &k, &mut layer));
+        root = root.child(toolbar(s, cx.chrome_insets(), &k, &mut layer));
         let mut body = row().grow(1.0).min_h(0.0).w_full().items_stretch();
         if let (Some(panel), Some(open)) = (s.panel, &s.doc) {
             body = body.child(sidebar::view(s, open, panel, &k));
@@ -177,7 +180,8 @@ fn tool(icon: &'static rune::Icon, name: &str, shortcut: &str) -> IconButton {
     }
 }
 
-fn toolbar(s: &Viewer, k: &Kit, layer: &mut Vec<El>) -> El {
+/// `window` is what the window's own buttons take at both ends.
+fn toolbar(s: &Viewer, window: ChromeInsets, k: &Kit, layer: &mut Vec<El>) -> El {
     let none = s.doc.is_none();
     let (page, count) = (s.current(), s.page_count());
     let left = row()
@@ -324,13 +328,17 @@ fn toolbar(s: &Viewer, k: &Kit, layer: &mut Vec<El>) -> El {
         )
         .child(tools_menu(s, k, layer));
 
+    let room = |buttons: f32| if buttons > 0.0 { buttons + 12.0 } else { 8.0 };
     row()
         .key("toolbar")
         .w_full()
-        .h(44.0)
+        .h(TOOLBAR)
         .px(8.0)
+        .pl(room(window.leading))
+        .pr(room(window.trailing))
         .gap(8.0)
         .center_y()
+        .window_drag()
         .fill(k.c.bg_base)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
         .child(left.grow(1.0))

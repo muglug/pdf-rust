@@ -1719,3 +1719,24 @@ fn the_side_panel_has_a_scroll_bar_and_a_presentation_none() {
     w.frames(30);
     assert!(thumb(&w, "pages-area", "scroll-bar").is_none() && !w.has("strip"));
 }
+
+#[test]
+fn the_toolbar_keeps_clear_of_the_windows_own_buttons() {
+    // The narrowest that the window gets.
+    let width = 650.0;
+    let rt = crate::viewer().headless_runtime((width, 360.0), Env::default());
+    let mut w = Window { rt };
+    w.rt.state.open_path(&pdf("tracemonkey.pdf"));
+    w.until("the document", |s| s.doc.is_some());
+    let elements = w.rt.elements();
+    let rect = |key: &str| {
+        let found = elements.iter().find(|e| e.key.as_deref() == Some(key));
+        found.unwrap().rect
+    };
+    let (first, last) = (rect("sidebar-toggle"), rect("tools-button"));
+    assert!(last[0] + last[2] <= width, "{last:?}");
+    if cfg!(target_os = "macos") {
+        // The last of the three ends at 76.
+        assert!(first[0] > 80.0 && first[0] < 100.0, "{first:?}");
+    }
+}
