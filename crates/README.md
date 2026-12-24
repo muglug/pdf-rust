@@ -18,6 +18,19 @@ match case, diacritics, whole words) and matches across line breaks and hyphens.
 Password-protected documents open with any password that PDF.js accepts, including those in which
 only the attachments are protected.
 
+Opening a document again returns to where you were, with the same zoom, rotation and layout. This is
+kept for the last 20 documents, in `places.txt`:
+
+- macOS: `~/Library/Application Support/PDF Viewer/`
+- Linux: `$XDG_STATE_HOME/PDF Viewer/` or `~/.local/state/PDF Viewer/`
+- Windows: `%LOCALAPPDATA%\PDF Viewer\`
+
+Documents are listed by the ID in the file or a hash of its start, never by name or path. Delete the
+file to forget them.
+
+A document that asks to be printed when it opens brings up the system's print dialog. Nothing is
+printed until you confirm there.
+
 ## Accessibility
 
 - Tagged PDFs are read by their structure: headings, lists, tables with their headers, figures with
@@ -35,11 +48,14 @@ Text is selected in the order the document draws it, as in PDF.js, even if its t
 ## Not ported
 
 Everything that changes a document (annotation editor, signatures, filling in forms), scripting,
-XFA forms, and the web build. Form fields and annotations can be seen and read, but only links are
-interactive.
+XFA forms, and the web build. Form fields and annotations can be seen and read, but only links and
+attached files can be used.
 
 Some fonts that aren't embedded, some shadings and a few damaged files that PDF.js can recover don't
 work, mostly for want of support in hayro.
+
+Printing is done by the system. On macOS, a layer that is a whole embedded drawing (a form with an
+`/OC` entry) is printed even if it's hidden.
 
 ## Checks
 

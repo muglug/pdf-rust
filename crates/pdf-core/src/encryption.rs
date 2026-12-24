@@ -4,7 +4,9 @@
 use std::sync::Arc;
 
 use hayro::hayro_syntax::Pdf;
-use hayro::hayro_syntax::object::{Array, Dict, Name, ObjectIdentifier};
+use hayro::hayro_syntax::object::{
+    Array, Dict, FromBytes, Name, ObjectIdentifier, String as PdfString,
+};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::document::Document;
@@ -42,7 +44,10 @@ fn keys(file: &[u8]) -> impl DoubleEndedIterator<Item = usize> {
     find_all(file, KEY).filter(|at| value(&file[at + KEY.len()..]).is_some())
 }
 
-fn find_all<'a>(file: &'a [u8], needle: &'a [u8]) -> impl DoubleEndedIterator<Item = usize> + 'a {
+pub(crate) fn find_all<'a>(
+    file: &'a [u8],
+    needle: &'a [u8],
+) -> impl DoubleEndedIterator<Item = usize> + 'a {
     (0..file.len().saturating_sub(needle.len() - 1)).filter(|at| file[*at..].starts_with(needle))
 }
 
@@ -104,15 +109,28 @@ pub(crate) fn trailer_entries(file: &[u8]) -> Vec<u8> {
         value(&file[at + KEY.len()..]).unwrap_or_default(),
     ]
     .concat();
-    let id = find_all(file, b"/ID")
-        .rev()
-        .filter_map(|at| value(&file[at + 3..]))
-        .find(|v| v.starts_with(b"["));
-    if let Some(id) = id {
+    if let Some(id) = id_entry(file) {
         out.extend_from_slice(b" /ID ");
         out.extend_from_slice(id);
     }
     out
+}
+
+/// The array of identifiers in the trailer, as written.
+fn id_entry(file: &[u8]) -> Option<&[u8]> {
+    find_all(file, b"/ID")
+        .rev()
+        .filter_map(|at| value(&file[at + 3..]))
+        .find(|v| v.starts_with(b"["))
+}
+
+/// The document's identifier, if it has one of the usual length.
+pub(crate) fn id(file: &[u8]) -> Option<Vec<u8>> {
+    let first = Array::from_bytes(id_entry(file)?)?
+        .iter::<PdfString<'_>>()
+        .next()?;
+    let id = first.as_bytes().to_vec();
+    (id.len() == 16).then_some(id)
 }
 
 /// The object `/Encrypt` refers to.

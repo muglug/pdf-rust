@@ -3,13 +3,15 @@
 //! The app hands [`Pool`] everything it wants, most urgent first, each time that changes. Work
 //! nobody has started and nobody wants any more is thereby dropped.
 
+use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
 
 use pdf_core::{
-    Attachment, Bitmap, Document, Field, Link, Note, OpenError, PageText, Region, Rotation,
-    SearchText, Session, Structure,
+    Attachment, Bitmap, Document, Field, Info, InitialView, Layer, Link, Note, OpenError,
+    OutlineItem, PageAttachment, PageText, Region, Rotation, SearchText, Session, Structure,
 };
 use rune::Waker;
 
@@ -64,7 +66,58 @@ impl PageColors {
 pub enum Job {
     Page(Shot),
     Thumbnail(Shot),
+    /// Everything there is to read on a page.
+    Contents(usize),
+    /// Only its text, to search or copy.
     Text(usize),
+}
+
+/// The number and generation of a layer.
+pub type LayerId = (u32, i32);
+
+/// A document and what it says about itself, all of which can take a while to work out.
+pub struct Loaded {
+    pub doc: Document,
+    /// The document to draw, which may be a copy with other layers.
+    pub shown: Document,
+    pub info: Info,
+    pub view: InitialView,
+    pub labels: Option<Vec<String>>,
+    pub lang: Option<String>,
+    pub outline: Vec<OutlineItem>,
+    pub attachments: Vec<Attachment>,
+    pub layers: Vec<Layer>,
+    pub visible_layers: HashSet<LayerId>,
+    pub radio_groups: Vec<Vec<LayerId>>,
+    pub fingerprint: String,
+}
+
+impl Loaded {
+    fn read(doc: Document) -> Self {
+        let visible_layers = doc.visible_layers();
+        Self {
+            shown: with_layers(&doc, &visible_layers).unwrap_or_else(|| doc.clone()),
+            info: doc.info(),
+            view: doc.initial_view(),
+            labels: doc.labels(),
+            lang: doc.language(),
+            outline: doc.outline(),
+            attachments: doc.attachments(),
+            layers: doc.layers(),
+            radio_groups: doc.radio_groups(),
+            fingerprint: doc.fingerprint(),
+            visible_layers,
+            doc,
+        }
+    }
+}
+
+fn with_layers(doc: &Document, visible: &HashSet<LayerId>) -> Option<Document> {
+    if doc.draws_layers(visible) {
+        Some(doc.clone())
+    } else {
+        doc.with_layers(visible)
+    }
 }
 
 /// What can be read from a page without drawing it.
@@ -75,6 +128,7 @@ pub struct Contents {
     pub links: Vec<Link>,
     pub notes: Vec<Note>,
     pub fields: Vec<Field>,
+    pub files: Vec<PageAttachment>,
     /// For tagged documents.
     pub structure: Option<Structure>,
 }
@@ -84,28 +138,41 @@ pub enum Message {
         ticket: u64,
         name: String,
         bytes: Arc<Vec<u8>>,
-        result: Result<Document, OpenError>,
+        result: Result<Box<Loaded>, OpenError>,
     },
     /// The file couldn't be read at all.
     Unreadable { ticket: u64, error: String },
     /// The attachments, now that a password was given for them.
     Unlocked {
         ticket: u64,
-        /// The one the user asked for.
-        index: usize,
-        result: Result<Vec<Attachment>, OpenError>,
+        /// The document, open to its last corner, and all attachments known of so far.
+        result: Result<(Document, Vec<Attachment>), OpenError>,
+    },
+    /// The document to draw now that other layers show, if it can be done.
+    Layered {
+        ticket: u64,
+        visible: HashSet<LayerId>,
+        shown: Option<Document>,
     },
     /// `None` when the page can't be drawn.
     Drawn {
         ticket: u64,
         job: Job,
         bitmap: Option<Bitmap>,
+        took: Duration,
     },
     Read {
         ticket: u64,
         page: usize,
         contents: Box<Contents>,
         access: Box<access::Page>,
+    },
+    /// The text of a page whose other contents nobody needs.
+    Text {
+        ticket: u64,
+        page: usize,
+        text: String,
+        search: SearchText,
     },
 }
 
@@ -125,10 +192,19 @@ struct Shared {
 struct Queue {
     /// Goes up with each document, so late results for the last one can be told apart.
     ticket: u64,
-    doc: Option<Document>,
+    docs: Option<Docs>,
     wanted: Vec<Job>,
+    /// Jobs being done, or whose results the app has yet to take in.
     running: Vec<(u64, Job)>,
     closed: bool,
+}
+
+/// A document as opened, and what to draw.
+#[derive(Clone)]
+struct Docs {
+    /// With links, structure and the like, which a copy with other layers may lack.
+    doc: Document,
+    shown: Document,
 }
 
 /// A panic while the lock is held leaves nothing half-done, so carry on.
@@ -160,10 +236,11 @@ impl Pool {
         *lock(&self.shared.waker) = Some(waker);
     }
 
-    pub fn set_document(&self, ticket: u64, doc: Option<Document>) {
+    /// Sets the document to work on, and what to draw for it, which may be a copy of it.
+    pub fn set_document(&self, ticket: u64, doc: Document, shown: Document) {
         let mut queue = lock(&self.shared.queue);
         queue.ticket = ticket;
-        queue.doc = doc;
+        queue.docs = Some(Docs { doc, shown });
         queue.wanted.clear();
         self.shared.changed.notify_all();
     }
@@ -174,6 +251,15 @@ impl Pool {
         queue.wanted = jobs;
         if !queue.wanted.is_empty() {
             self.shared.changed.notify_all();
+        }
+    }
+
+    /// The app has the result of a job, so if it asks for the same again it means it.
+    pub fn received(&self, ticket: u64, job: Job) {
+        let mut queue = lock(&self.shared.queue);
+        queue.running.retain(|r| *r != (ticket, job));
+        if queue.ticket == ticket {
+            queue.wanted.retain(|j| *j != job);
         }
     }
 
@@ -202,7 +288,8 @@ impl Pool {
                 }
             };
             let result = catch_unwind(AssertUnwindSafe(|| {
-                Document::open(bytes.to_vec(), password.as_deref())
+                let doc = Document::open(bytes.clone(), password.as_deref())?;
+                Ok(Box::new(Loaded::read(doc)))
             }))
             .unwrap_or(Err(OpenError::Invalid));
             pool.send(Message::Opened {
@@ -215,21 +302,35 @@ impl Pool {
     }
 
     /// Reads the attachments of a document in which only they are encrypted.
-    pub fn unlock(&self, ticket: u64, doc: Document, index: usize, password: String) {
+    /// `pages` are those that files are known to be attached to.
+    pub fn unlock(&self, ticket: u64, doc: Document, pages: Vec<usize>, password: String) {
         let pool = self.clone();
         std::thread::spawn(move || {
             let result = catch_unwind(AssertUnwindSafe(|| {
-                let doc = Document::open(doc.bytes().to_vec(), Some(&password))?;
+                let doc = Document::open(doc.data(), Some(&password))?;
                 if doc.attachments_locked() {
                     return Err(OpenError::PasswordNeeded);
                 }
-                Ok(doc.attachments())
+                let mut files = doc.attachments();
+                for page in pages {
+                    add_files(&mut files, &doc.page_attachments(page));
+                }
+                Ok((doc, files))
             }))
             .unwrap_or(Err(OpenError::Invalid));
-            pool.send(Message::Unlocked {
+            pool.send(Message::Unlocked { ticket, result });
+        });
+    }
+
+    /// Prepares a document to be drawn with other layers visible.
+    pub fn show_layers(&self, ticket: u64, doc: Document, visible: HashSet<LayerId>) {
+        let pool = self.clone();
+        std::thread::spawn(move || {
+            let shown = catch_unwind(AssertUnwindSafe(|| with_layers(&doc, &visible)));
+            pool.send(Message::Layered {
                 ticket,
-                index,
-                result,
+                visible,
+                shown: shown.unwrap_or_default(),
             });
         });
     }
@@ -245,14 +346,14 @@ impl Pool {
 
     fn work(&self) {
         loop {
-            let (ticket, doc) = {
+            let (ticket, docs) = {
                 let mut queue = lock(&self.shared.queue);
                 loop {
                     if queue.closed {
                         return;
                     }
-                    if let Some(doc) = &queue.doc {
-                        break (queue.ticket, doc.clone());
+                    if let Some(docs) = &queue.docs {
+                        break (queue.ticket, docs.clone());
                     }
                     queue = self
                         .shared
@@ -263,20 +364,17 @@ impl Pool {
             };
             // A malformed file can panic the renderer. Its caches may then be in any state, so
             // start again with a new session.
-            while catch_unwind(AssertUnwindSafe(|| self.serve(ticket, &doc))).is_err() {
+            while catch_unwind(AssertUnwindSafe(|| self.serve(ticket, &docs))).is_err() {
                 if let Some((ticket, job)) = CURRENT.take() {
-                    lock(&self.shared.queue)
-                        .running
-                        .retain(|r| *r != (ticket, job));
-                    self.fail(ticket, job, &doc);
+                    self.fail(ticket, job, &docs.doc);
                 }
             }
         }
     }
 
     /// Does jobs until the document changes.
-    fn serve(&self, ticket: u64, doc: &Document) {
-        let session = Session::new(doc);
+    fn serve(&self, ticket: u64, docs: &Docs) {
+        let session = Session::new(&docs.shown);
         loop {
             let job = {
                 let mut queue = lock(&self.shared.queue);
@@ -302,6 +400,7 @@ impl Pool {
                 }
             };
             CURRENT.set(Some((ticket, job)));
+            let started = Instant::now();
             let message = match job {
                 Job::Page(shot) | Job::Thumbnail(shot) => {
                     let mut bitmap =
@@ -313,18 +412,25 @@ impl Pool {
                         ticket,
                         job,
                         bitmap,
+                        took: started.elapsed(),
                     }
+                }
+                Job::Contents(page) => {
+                    let text = session.text(page).unwrap_or_default();
+                    read(ticket, page, contents(&docs.doc, page, text))
                 }
                 Job::Text(page) => {
                     let text = session.text(page).unwrap_or_default();
-                    read(ticket, page, contents(doc, page, text))
+                    Message::Text {
+                        ticket,
+                        page,
+                        search: SearchText::new(text.text()),
+                        text: text.text().to_owned(),
+                    }
                 }
             };
             CURRENT.set(None);
             self.send(message);
-            lock(&self.shared.queue)
-                .running
-                .retain(|r| *r != (ticket, job));
         }
     }
 
@@ -335,13 +441,20 @@ impl Pool {
                 ticket,
                 job,
                 bitmap: None,
+                took: Duration::ZERO,
             },
             // The rest may be fine without the text.
-            Job::Text(page) => {
+            Job::Contents(page) => {
                 let rest = || contents(doc, page, PageText::default());
                 let rest = catch_unwind(AssertUnwindSafe(rest)).unwrap_or_default();
                 read(ticket, page, rest)
             }
+            Job::Text(page) => Message::Text {
+                ticket,
+                page,
+                text: String::new(),
+                search: SearchText::default(),
+            },
         });
     }
 }
@@ -367,9 +480,22 @@ fn contents(doc: &Document, page: usize, text: PageText) -> Contents {
         search: SearchText::new(text.text()),
         notes: doc.notes(page),
         fields: doc.fields(page),
+        files: doc.page_attachments(page),
         structure: doc.structure(page, &text),
         links,
         text,
+    }
+}
+
+/// Adds files attached to a page to the list of attachments, which may have them already.
+pub fn add_files(list: &mut Vec<Attachment>, files: &[PageAttachment]) {
+    for PageAttachment { file, .. } in files {
+        if !list
+            .iter()
+            .any(|a| a.key == file.key || a.name == file.name)
+        {
+            list.push(file.clone());
+        }
     }
 }
 

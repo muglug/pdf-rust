@@ -47,6 +47,17 @@ pub(crate) fn copy(doc: &Document) -> Vec<u8> {
     writer.file
 }
 
+/// Writes the entries of a dictionary, apart from some, as they are when decrypted.
+pub(crate) fn write_entries(file: &mut Vec<u8>, dict: &Dict<'_>, without: &[&[u8]]) {
+    let mut writer = Writer {
+        file: std::mem::take(file),
+        seen: HashSet::new(),
+        queue: VecDeque::new(),
+    };
+    writer.entries(dict, without, 0);
+    *file = writer.file;
+}
+
 struct Writer {
     file: Vec<u8>,
     seen: HashSet<ObjRef>,
@@ -81,6 +92,11 @@ impl Writer {
 
     fn dict(&mut self, dict: &Dict<'_>, without: &[&[u8]], depth: usize) {
         self.file.extend_from_slice(b"<<");
+        self.entries(dict, without, depth);
+        self.file.extend_from_slice(b">>");
+    }
+
+    fn entries(&mut self, dict: &Dict<'_>, without: &[&[u8]], depth: usize) {
         for (key, value) in dict.entries() {
             if !without.contains(&key.as_ref()) {
                 self.name(key.as_ref());
@@ -88,7 +104,6 @@ impl Writer {
                 self.value(&value, depth + 1);
             }
         }
-        self.file.extend_from_slice(b">>");
     }
 
     fn object(&mut self, object: &Object<'_>, depth: usize) {

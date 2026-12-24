@@ -48,7 +48,7 @@ pub(crate) fn annotations<'a>(doc: &'a Document, page: usize) -> Vec<Dict<'a>> {
         .collect()
 }
 
-fn id_of(annot: &Dict<'_>) -> Option<Id> {
+pub(crate) fn id_of(annot: &Dict<'_>) -> Option<Id> {
     annot.obj_id().map(|id| (id.obj_number, id.gen_number))
 }
 

@@ -7,6 +7,7 @@ mod find;
 mod icons;
 mod layout;
 mod menus;
+mod places;
 mod sidebar;
 #[cfg(test)]
 mod tests;
@@ -38,6 +39,8 @@ fn viewer() -> App<Viewer> {
     };
     let app = App::new(spec)
         .on_key_capture(view::on_key_capture)
+        .on_close(|s, _| s.save_place())
+        .on_quit(|s, _| s.save_place())
         .on_open_files(|s, files, _| {
             if let Some(file) = files.first() {
                 s.open_path(file);

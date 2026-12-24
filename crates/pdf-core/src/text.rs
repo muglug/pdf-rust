@@ -19,6 +19,9 @@ use crate::strings;
 
 /// A gap wider than this share of the font size is a space (`SPACE_IN_FLOW_MIN_FACTOR`).
 const SPACE_FACTOR: f64 = 0.102;
+/// A gap narrower than this isn't one, even if the document puts a space there
+/// (`NOT_A_SPACE_FACTOR`).
+const NO_SPACE_FACTOR: f64 = 0.03;
 /// Moving off the baseline by more than this share of the font size starts a new line.
 const LINE_FACTOR: f64 = 0.5;
 /// Moving back along the baseline by more than this many font sizes starts a new line.
@@ -222,6 +225,8 @@ pub(crate) struct TextDevice {
     marks: Vec<Mark>,
     /// The tag of each marked-content sequence that is open.
     open: Vec<u32>,
+    /// The size of the page. Text outside it can't be seen, so it's left out.
+    page: Option<(f64, f64)>,
 }
 
 /// A character, its box, and the marked content it belongs to.
@@ -233,6 +238,8 @@ struct Pen {
     dir: Vec2,
     size: f64,
     vertical: bool,
+    /// If the glyph was a space, where the one before it ended.
+    before_space: Option<Point>,
 }
 
 #[derive(Default)]
@@ -243,6 +250,23 @@ struct Line {
 }
 
 impl TextDevice {
+    pub(crate) fn new(width: f32, height: f32) -> Self {
+        Self {
+            page: Some((width.into(), height.into())),
+            ..Self::default()
+        }
+    }
+
+    fn is_on_page(&self, glyph: &Placed) -> bool {
+        let (from, to) = (glyph.origin, glyph.origin + glyph.along);
+        self.page.is_none_or(|(w, h)| {
+            from.x.max(to.x) >= 0.0
+                && from.x.min(to.x) <= w
+                && from.y.max(to.y) >= 0.0
+                && from.y.min(to.y) <= h
+        })
+    }
+
     pub(crate) fn finish(self) -> PageText {
         let mut out = PageText {
             marks: self.marks,
@@ -276,7 +300,8 @@ impl TextDevice {
 
     fn push(&mut self, glyph: &Placed) {
         let size = glyph.size();
-        if !(size.is_finite() && size > 0.0) || !glyph.origin.is_finite() {
+        if !(size.is_finite() && size > 0.0) || !glyph.origin.is_finite() || !self.is_on_page(glyph)
+        {
             return;
         }
         let dir = if glyph.vertical {
@@ -314,6 +339,20 @@ impl TextDevice {
             }
         }
 
+        // A space that the next glyph is drawn over isn't seen as one.
+        if let Some(pen) = &self.last
+            && let Some(end) = pen.before_space
+            && !glyph.vertical
+            && (pen.end - pen.origin).hypot() > SPACE_FACTOR * size
+            && (glyph.origin - pen.origin).hypot() < NO_SPACE_FACTOR * size
+            && (glyph.origin - end).hypot() < NO_SPACE_FACTOR * size
+        {
+            let line = self.line();
+            if line.chars.last().is_some_and(|(c, ..)| *c == ' ') {
+                line.chars.pop();
+            }
+        }
+
         let tag = self.tag();
         match self.follow(glyph, dir, size) {
             Follow::NewLine => self.lines.push(Line::default()),
@@ -333,7 +372,12 @@ impl TextDevice {
             if let Some(parts) = split_ligature(c) {
                 line.chars.extend(parts.chars().map(|c| (c, rect, tag)));
             } else if let Some(c) = clean(c) {
-                line.chars.push((c, rect, tag));
+                match line.chars.last_mut() {
+                    // Several in a row make one wide space, and those that start a line none.
+                    None if c == ' ' => {}
+                    Some((' ', space, _)) if c == ' ' => *space = space.union(&rect),
+                    _ => line.chars.push((c, rect, tag)),
+                }
             }
         };
         match &glyph.text {
@@ -346,6 +390,8 @@ impl TextDevice {
         {
             line.leftward += if rb.x < ra.x { 1 } else { -1 };
         }
+        let is_space = matches!(glyph.text, Glyphs::One(c) if clean(c) == Some(' '));
+        let before_space = self.last.as_ref().filter(|_| is_space).map(|p| p.end);
 
         self.last = Some(Pen {
             origin: glyph.origin,
@@ -353,6 +399,7 @@ impl TextDevice {
             dir,
             size,
             vertical: glyph.vertical,
+            before_space,
         });
     }
 
@@ -437,7 +484,7 @@ impl Follow {
 /// Maps the characters a PDF uses for spacing to plain spaces and drops control characters.
 fn clean(c: char) -> Option<char> {
     match c {
-        '\t' | '\n' | '\r' | '\u{a0}' => Some(' '),
+        c if c.is_whitespace() => Some(' '),
         // A soft hyphen in a content stream is a hyphen that was drawn.
         '\u{ad}' => Some('-'),
         '\u{0}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}' => None,

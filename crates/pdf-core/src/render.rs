@@ -148,7 +148,7 @@ impl<'a> Session<'a> {
                 ..self.settings.clone()
             },
         );
-        let mut device = TextDevice::default();
+        let mut device = TextDevice::new(w, h);
         interpret_page(raw, &mut context, &mut device);
         Some(device.finish())
     }

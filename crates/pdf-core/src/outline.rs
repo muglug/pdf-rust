@@ -22,6 +22,7 @@ pub struct OutlineItem {
     /// Whether the document asks for the children to be shown at first.
     pub open: bool,
     pub children: Vec<OutlineItem>,
+    count: i32,
 }
 
 pub(crate) fn read(doc: &Document) -> Vec<OutlineItem> {
@@ -53,20 +54,76 @@ fn siblings(
             let mut rgb = c.iter::<f32>();
             Some([rgb.next()?, rgb.next()?, rgb.next()?])
         });
+        let count = dict.get::<i32>("Count").unwrap_or(0);
+        let children = siblings(doc, &dict, depth + 1, seen);
         items.push(OutlineItem {
-            title: dict
-                .get::<PdfString<'_>>("Title")
-                .map(|t| strings::decode(t.as_bytes()))
-                .unwrap_or_default(),
+            title: title(&dict),
             action: read_action(doc, &dict),
             italic: flags & 1 != 0,
             bold: flags & 2 != 0,
             color: color.filter(|c| *c != [0.0; 3]),
-            open: dict.get::<i32>("Count").is_some_and(|c| c > 0),
-            children: siblings(doc, &dict, depth + 1, seen),
+            open: is_open(count, &children),
+            children,
+            count,
         });
         from = dict;
         key = "Next";
     }
     items
+}
+
+fn title(dict: &Dict<'_>) -> String {
+    let title = dict.get::<PdfString<'_>>("Title");
+    let title: String = title
+        .map(|t| strings::decode(t.as_bytes()))
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| *c != '\0')
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    if title.trim().is_empty() {
+        "–".to_owned()
+    } else {
+        title
+    }
+}
+
+/// Whether to show an item's children at first. A negative count means not to, if it is the number
+/// of items that would appear. Many documents get it wrong, and mean nothing by it
+/// (`_addToggleButton` of pdf.js's `web/pdf_outline_viewer.js`).
+fn is_open(count: i32, children: &[OutlineItem]) -> bool {
+    fn shown(items: &[OutlineItem]) -> usize {
+        let nested = items.iter().filter(|i| i.count > 0);
+        items.len() + nested.map(|i| shown(&i.children)).sum::<usize>()
+    }
+    count >= 0 || count.unsigned_abs() as usize != shown(children)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(count: i32, children: Vec<OutlineItem>) -> OutlineItem {
+        OutlineItem {
+            title: String::new(),
+            action: None,
+            bold: false,
+            italic: false,
+            color: None,
+            open: true,
+            children,
+            count,
+        }
+    }
+
+    #[test]
+    fn only_a_right_negative_count_closes_an_item() {
+        let children = [
+            item(2, vec![item(0, vec![]), item(0, vec![])]),
+            item(-1, vec![item(0, vec![])]),
+        ];
+        assert!(!is_open(-4, &children));
+        assert!(is_open(-2, &children));
+        assert!(is_open(0, &children) && is_open(4, &children));
+    }
 }

@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use pdf_core::Rotation;
 use rune::a11y::Role;
-use rune::{Color, Env, Key, KeyEvent, Mods, Runtime, SystemContrast};
+use rune::{Color, Env, Key, KeyEvent, Mods, PhysicalInput, Runtime, SystemContrast, WheelEvent};
 
-use crate::app::{ColorChoice, FIND_INPUT, PAGE_INPUT, Panel, Viewer};
+use crate::app::{ColorChoice, FIND_INPUT, Open, PAGE_INPUT, Panel, Viewer};
 use crate::layout::{Scroll, Spread, Zoom};
 
 struct Window {
@@ -193,6 +193,54 @@ impl Window {
             .to_owned()
     }
 
+    fn doc(&self) -> &Open {
+        self.rt.state.doc.as_ref().unwrap()
+    }
+
+    fn command_key(&mut self, key: Key) {
+        let mac = cfg!(target_os = "macos");
+        let mods = Mods {
+            cmd: true,
+            logo: mac,
+            ctrl: !mac,
+            ..Mods::default()
+        };
+        self.key(key, mods);
+    }
+
+    fn press(&mut self, key: Key) {
+        self.key(key, Mods::default());
+    }
+
+    fn click_at(&mut self, x: f32, y: f32, shift: bool) {
+        let hold = |shift| {
+            PhysicalInput::Modifiers(Mods {
+                shift,
+                ..Mods::default()
+            })
+        };
+        self.rt.physical_input(hold(shift));
+        self.rt.pointer_move(x, y);
+        self.rt.pointer_down(x, y);
+        self.rt.pointer_up(x, y);
+        self.frames(2);
+        self.rt.physical_input(hold(false));
+    }
+
+    fn present(&mut self) {
+        self.rt.key(KeyEvent {
+            key: Key::Command('p'),
+            mods: Mods {
+                cmd: true,
+                alt: true,
+                logo: true,
+                ..Mods::default()
+            },
+        });
+        self.frames(2);
+        assert!(self.rt.state.presenting.is_some());
+    }
+
     fn has(&self, key: &str) -> bool {
         self.rt.find(key).is_some()
     }
@@ -246,10 +294,10 @@ fn select_all_copies_pages_that_were_never_shown() {
     w.command('a');
     assert!(w.rt.state.doc.as_ref().unwrap().all_selected);
     w.command('c');
-    w.until("every page's text", |s| {
-        s.doc.as_ref().unwrap().pages.len() == 14
-    });
-    w.frames(2);
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while board.content().is_none() && Instant::now() < deadline {
+        w.frames(1);
+    }
     let copied = board
         .content()
         .expect("something was copied")
@@ -286,12 +334,9 @@ fn find_counts_highlights_and_moves_between_matches() {
         mounted.contains(&page),
         "page {page} is not among {mounted:?}"
     );
-    assert!(
-        w.rt.state
-            .match_rects(page)
-            .iter()
-            .any(|(_, current)| *current)
-    );
+    w.until("the match to be marked", |s| {
+        s.match_rects(page).iter().any(|(_, current)| *current)
+    });
 
     w.key(
         Key::Enter,
@@ -476,11 +521,11 @@ fn hiding_a_layer_redraws_the_page_and_drops_its_text() {
     for id in ids {
         w.rt.state.toggle_layer(id);
     }
-    w.until("the new page", |s| {
+    w.until("the text of the layers just shown", |s| {
         let open = s.doc.as_ref().unwrap();
-        open.pages.contains_key(&0) && open.drawn[&0].shot.scale > 0.0
+        let now = open.pages[&0].contents.text.text().chars().count();
+        now > text && open.drawn[&0].shot.scale > 0.0
     });
-    assert!(count(&w) > text, "text of the layers just shown");
 }
 
 #[test]
@@ -681,4 +726,393 @@ fn pages_can_be_drawn_in_other_colors() {
     w.until("the colors of the system", |s| {
         shown(s).is_some_and(|c| c.background == [32, 32, 32] && c.text == [250, 250, 250])
     });
+}
+
+/// Writes a document of `count` empty pages, with more in its catalog and on each page.
+fn made(name: &str, count: usize, catalog: &str, page: &str, objects: &[&str]) -> PathBuf {
+    let mut out = String::from("%PDF-1.7\n");
+    let mut offsets = Vec::new();
+    let mut add = |number: usize, object: &str| {
+        offsets.push((number, out.len()));
+        let _ = write!(out, "{number} 0 obj\n{object}\nendobj\n");
+    };
+    add(1, &format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>"));
+    let kids: String = (0..count).map(|i| format!("{} 0 R ", 100 + i)).collect();
+    add(
+        2,
+        &format!("<< /Type /Pages /Kids [{kids}] /Count {count} >>"),
+    );
+    for i in 0..count {
+        add(
+            100 + i,
+            &format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] {page} >>"),
+        );
+    }
+    for (i, object) in objects.iter().enumerate() {
+        add(10 + i, object);
+    }
+    let xref = out.len();
+    out += "xref\n0 1\n0000000000 65535 f \n";
+    for (number, offset) in offsets {
+        let _ = write!(out, "{number} 1\n{offset:010} 00000 n \n");
+    }
+    let size = 100 + count;
+    let _ = write!(
+        out,
+        "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    );
+    let path = std::env::temp_dir().join(format!("pdf-viewer-{}-{name}.pdf", std::process::id()));
+    std::fs::write(&path, out).unwrap();
+    path
+}
+
+#[test]
+fn a_document_laid_out_as_single_pages_still_scrolls() {
+    for name in ["basicapi.pdf", "TAMReview.pdf"] {
+        let mut w = Window::open(name);
+        assert_eq!(
+            (w.rt.state.scroll, w.rt.state.spread),
+            (Scroll::Vertical, Spread::None)
+        );
+        let height = w.doc().layout.pages[0].unwrap()[3];
+        for _ in 0..40 {
+            w.rt.wheel(550.0, 400.0, -height / 40.0);
+            w.frames(1);
+        }
+        w.frames(30);
+        assert!(w.rt.state.current() >= 1, "{name}");
+    }
+}
+
+#[test]
+fn giving_up_on_a_password_leaves_the_open_document_working() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.rt.state.open_path(&pdf("issue6010_1.pdf"));
+    // Meanwhile the first one goes on being drawn.
+    w.press(Key::End);
+    w.until("the prompt and the last page", |s| {
+        s.password.is_some() && s.doc.as_ref().unwrap().drawn.contains_key(&13)
+    });
+    w.frames(3);
+    w.press(Key::Escape);
+    assert!(w.rt.state.password.is_none() && w.rt.state.opening.is_none());
+    w.rt.state.go_to_page(6, &mut rune::Tx::default());
+    w.frames(2);
+    w.until("another page", |s| {
+        let open = s.doc.as_ref().unwrap();
+        open.drawn.contains_key(&6) && open.pages.contains_key(&6)
+    });
+    assert_eq!(w.rt.state.page_count(), 14);
+}
+
+#[test]
+fn a_failed_opening_keeps_the_layers_as_they_were() {
+    let mut w = Window::open("issue269_2.pdf");
+    let all: Vec<_> = w.doc().layers.iter().filter_map(|l| l.id).collect();
+    let shown = w.doc().shown_layers.clone();
+    for id in all.into_iter().filter(|id| !shown.contains(id)) {
+        w.rt.state.toggle_layer(id);
+    }
+    let before = w.doc().pages[&0].contents.text.text().len();
+    let changed = move |s: &Viewer| {
+        let open = s.doc.as_ref().unwrap();
+        open.pages[&0].contents.text.text().len() > before
+    };
+    w.until("the other layers", changed);
+    w.rt.state.open_path(&pdf("poppler-85140-0.pdf"));
+    w.until("the message", |s| s.notice.is_some());
+    w.command('=');
+    w.until("the larger page", |s| {
+        s.doc.as_ref().unwrap().drawn[&0].shot.scale > 0.0
+    });
+    w.frames(20);
+    assert!(changed(&w.rt.state));
+    // And there's a way back.
+    assert!(w.rt.state.can_reset_layers());
+    w.rt.state.reset_layers();
+    w.until("the first layers", move |s| !changed(s));
+    assert_eq!(w.doc().shown_layers, shown);
+}
+
+#[test]
+fn links_and_the_search_outlive_a_change_of_layers() {
+    let mut w = Window::open("issue15372.pdf");
+    let count = |w: &Window| {
+        let contents = &w.doc().pages[&0].contents;
+        (contents.links.len(), contents.structure.is_some())
+    };
+    let before = count(&w);
+    w.command('f');
+    w.type_text("e");
+    w.until("the search", |s| {
+        !s.find.is_searching() && s.find.count().0 > 0
+    });
+    let id = w.doc().layers.iter().find_map(|l| l.id).unwrap();
+    w.rt.state.toggle_layer(id);
+    w.until("the other layers", |s| {
+        s.doc.as_ref().unwrap().words.is_empty()
+    });
+    w.until("the new search", |s| {
+        !s.find.is_searching() && !s.doc.as_ref().unwrap().pages[&0].stale
+    });
+    assert_eq!(count(&w), before);
+}
+
+#[test]
+fn find_again_works_with_the_bar_closed_and_from_where_the_reader_is() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.command('f');
+    w.type_text("trace");
+    w.until("the search", |s| {
+        !s.find.is_searching() && s.find.count().0 == 1
+    });
+    w.press(Key::Escape);
+    assert!(w.rt.state.match_rects(0).is_empty());
+    w.command('g');
+    w.until("the next match", |s| s.find.count().0 == 2);
+    assert!(!w.rt.state.find.open && !w.rt.state.match_rects(0).is_empty());
+
+    // After going elsewhere, the next one is the first from there.
+    w.press(Key::End);
+    w.command('g');
+    w.frames(3);
+    assert_eq!(w.rt.state.find.current_match().unwrap().0, 13);
+    w.press(Key::Escape);
+    assert!(w.rt.state.match_rects(13).is_empty());
+}
+
+#[test]
+fn the_wheel_and_shift_click_turn_pages_in_a_presentation() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.present();
+    let turn = |w: &mut Window, dy: f32| {
+        std::thread::sleep(Duration::from_millis(60));
+        w.rt.wheel_event(WheelEvent::new(0.0, dy).at(500.0, 400.0));
+        w.frames(1);
+        w.rt.state.current()
+    };
+    // It takes a certain distance, and only counts in one direction.
+    assert_eq!(turn(&mut w, -50.0), 0);
+    assert_eq!(turn(&mut w, 30.0), 0);
+    assert_eq!(turn(&mut w, -50.0), 0);
+    assert_eq!(turn(&mut w, -50.0), 1);
+    w.rt.wheel_event(WheelEvent::new(0.0, -200.0).at(500.0, 400.0));
+    w.frames(1);
+    assert_eq!(w.rt.state.current(), 1, "too soon after the last");
+    assert_eq!(turn(&mut w, -100.0), 2);
+    assert_eq!(turn(&mut w, 100.0), 1);
+
+    w.click_at(500.0, 400.0, false);
+    w.frames(1);
+    assert_eq!(w.rt.state.current(), 2);
+    w.click_at(500.0, 400.0, true);
+    w.frames(1);
+    assert_eq!(w.rt.state.current(), 1);
+    assert!(!w.rt.state.pointer_hidden());
+    w.until("the pointer to go", |s| s.pointer_hidden());
+    w.rt.pointer_move(300.0, 300.0);
+    w.frames(1);
+    assert!(!w.rt.state.pointer_hidden());
+}
+
+#[test]
+fn keys_turn_whole_pages() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.command_key(Key::Down);
+    assert_eq!(w.rt.state.current(), 13);
+    w.command_key(Key::Up);
+    assert_eq!(w.rt.state.current(), 0);
+    // Not while there is more of the page to scroll to.
+    w.press(Key::PageDown);
+    w.frames(60);
+    assert_eq!(w.rt.state.current(), 0);
+    w.rt.state.zoom = Zoom::PageFit;
+    w.press(Key::Text("r".into()));
+    w.press(Key::Text("R".into()));
+    for (i, key) in [Key::Down, Key::PageDown, Key::Text(" ".into()), Key::Right]
+        .into_iter()
+        .enumerate()
+    {
+        w.press(key);
+        assert_eq!(w.rt.state.current(), i + 1);
+    }
+    for (i, key) in [Key::Up, Key::PageUp, Key::Backspace, Key::Left]
+        .into_iter()
+        .enumerate()
+    {
+        w.press(key);
+        assert_eq!(w.rt.state.current(), 3 - i);
+    }
+}
+
+#[test]
+fn thumbnails_follow_the_page_in_view() {
+    let mut w = Window::open("tracemonkey.pdf");
+    let seen = |w: &Window, page: usize| {
+        let rect = |key: &str| {
+            let elements = w.rt.elements();
+            let found = elements.into_iter().find(|e| e.key.as_deref() == Some(key));
+            found.map(|e| e.rect)
+        };
+        let [_, top, _, height] = rect("thumbs").unwrap();
+        rect(&format!("thumb-{page}")).is_some_and(|r| r[1] >= top && r[1] < top + height)
+    };
+    // Also when the list opens on a page far down.
+    w.press(Key::End);
+    w.click("sidebar-toggle");
+    w.frames(3);
+    assert!(seen(&w, 13));
+    w.press(Key::Home);
+    w.frames(3);
+    assert!(seen(&w, 0) && !seen(&w, 13));
+    for page in 1..14 {
+        w.press(Key::Text("n".into()));
+        w.frames(2);
+        assert!(seen(&w, page), "page {page}");
+    }
+}
+
+#[test]
+fn the_outline_opens_closes_and_shows_the_place() {
+    let items = [
+        "<< /First 11 0 R /Last 12 0 R >>",
+        "<< /Title (One) /Dest [100 0 R /Fit] /First 13 0 R /Last 13 0 R /Count -1 /Next 12 0 R >>",
+        "<< /Title (Two) /Dest [105 0 R /Fit] >>",
+        "<< /Title (Deep) /Dest [102 0 R /Fit] /First 14 0 R /Last 14 0 R /Count -1 >>",
+        "<< /Title (Deeper) /Dest [103 0 R /Fit] >>",
+    ];
+    let path = made(
+        "outline",
+        8,
+        "/PageMode /UseOutlines /Outlines 10 0 R",
+        "",
+        &items,
+    );
+    let mut w = Window::empty();
+    w.rt.state.open_path(&path);
+    w.until("the document", |s| s.doc.is_some());
+    std::fs::remove_file(path).unwrap();
+    w.frames(3);
+    assert_eq!(w.rt.state.panel, Some(Panel::Outline));
+    assert!(w.has("outline-1") && !w.has("outline-0.0"));
+    w.rt.state.go_to_page(4, &mut rune::Tx::default());
+    w.click("outline-current");
+    // The nearest item before the page, for which others had to open.
+    assert_eq!(w.doc().outline_at.as_deref(), Some(&[0, 0, 0][..]));
+    assert!(w.has("outline-0.0.0"));
+    w.click("Collapse All");
+    assert!(!w.has("outline-0.0"));
+    w.click("Expand All");
+    assert!(w.has("outline-0.0.0"));
+    // With Shift, all that is under it closes as well.
+    let arrow = w.rt.elements().into_iter();
+    let mut arrow = arrow.filter(|e| e.key.as_deref() == Some("outline-toggle-0"));
+    let [x, y, width, height] = arrow.next().unwrap().rect;
+    w.click_at(x + width / 2.0, y + height / 2.0, true);
+    w.frames(2);
+    w.click("outline-toggle-0");
+    assert!(w.has("outline-0.0") && !w.has("outline-0.0.0"));
+}
+
+#[test]
+fn a_file_on_a_page_can_be_saved_from_the_page_and_the_panel() {
+    let w = Window::open("annotation-fileattachment.pdf");
+    assert!(w.has("file-0"));
+    let names: Vec<&str> = w.doc().attachments.iter().map(|a| &a.name[..]).collect();
+    assert_eq!(names, ["Test.txt"]);
+    let spoken = w.read_aloud(0);
+    assert!(spoken.contains("Button \"Save Test.txt\""), "{spoken}");
+}
+
+#[test]
+fn a_document_that_wants_printing_brings_up_the_dialog_once() {
+    thread_local!(static PRINTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+    let mut w = Window::empty();
+    w.rt.state.printer = |file, name| {
+        assert!(file.starts_with(b"%PDF") && name == "autoprint.pdf");
+        PRINTED.set(PRINTED.get() + 1);
+        Ok(())
+    };
+    w.rt.state.open_path(&pdf("autoprint.pdf"));
+    w.until("the dialog", |_| PRINTED.get() > 0);
+    w.command('=');
+    w.frames(20);
+    assert_eq!(PRINTED.get(), 1);
+}
+
+#[test]
+fn a_document_opens_where_it_was_left() {
+    let folder = std::env::temp_dir().join(format!("pdf-viewer-left-{}", std::process::id()));
+    let places = folder.join("places.txt");
+    let start = |name: &str| {
+        let mut w = Window::empty();
+        w.rt.state.places = Some(places.clone());
+        w.rt.state.open_path(&pdf(name));
+        w.until("the document", |s| s.doc.is_some());
+        w.frames(3);
+        w
+    };
+    let mut w = start("tracemonkey.pdf");
+    w.rt.state.go_to_page(5, &mut rune::Tx::default());
+    w.command('=');
+    w.press(Key::Text("r".into()));
+    w.click("sidebar-toggle");
+    w.press(Key::Down);
+    let (offset, scale) = (w.rt.state.offset, w.rt.state.scale);
+    // Opening another document is when the place in this one is written down at the latest.
+    w.rt.state.open_path(&pdf("basicapi.pdf"));
+    w.until("the other document", |s| s.page_count() == 3);
+    let text = std::fs::read_to_string(&places).unwrap();
+    assert!(
+        text.contains("page=6") && !text.contains("tracemonkey"),
+        "{text}"
+    );
+
+    let w = start("tracemonkey.pdf");
+    let s = &w.rt.state;
+    assert_eq!(
+        (s.current(), s.scale, s.rotation),
+        (5, scale, Rotation::Quarter)
+    );
+    assert_eq!(s.panel, Some(Panel::Thumbnails));
+    assert!(
+        (s.offset[1] - offset[1]).abs() < 2.0,
+        "{:?} {offset:?}",
+        s.offset
+    );
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn only_the_contents_of_pages_near_the_reader_are_kept() {
+    let mut w = Window::open("freeculture.pdf");
+    let pages = w.rt.state.page_count();
+    assert!(pages > 300);
+    w.command('f');
+    w.type_text("culture");
+    w.until("the search", |s| {
+        !s.find.is_searching() && s.find.count().0 > 0
+    });
+    assert_eq!(w.doc().words.len(), pages);
+    for _ in 0..120 {
+        w.press(Key::Text("n".into()));
+        w.press(Key::Enter);
+    }
+    assert!(w.doc().pages.len() < 60, "{}", w.doc().pages.len());
+}
+
+#[test]
+fn a_page_that_cannot_be_drawn_says_so_once() {
+    let mut w = Window::empty();
+    let path = made("ok", 2, "", "", &[]);
+    w.rt.state.open_path(&path);
+    w.until("the document", |s| s.doc.is_some());
+    std::fs::remove_file(path).unwrap();
+    w.rt.state.drawing_failed(0);
+    w.frames(2);
+    assert!(w.has("notice"));
+    w.click("dismiss");
+    w.rt.state.drawing_failed(0);
+    w.frames(2);
+    assert!(!w.has("notice"));
 }

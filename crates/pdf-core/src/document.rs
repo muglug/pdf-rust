@@ -4,21 +4,21 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
 use hayro::hayro_interpret::util::TransformExt;
-use hayro::hayro_syntax::metadata::Metadata;
 use hayro::hayro_syntax::object::{DateTime, Dict, FromObject, Name, Object, ObjectIdentifier};
 use hayro::hayro_syntax::page::Page;
 use hayro::hayro_syntax::{DecryptionError, LoadPdfError, Pdf, PdfVersion};
 use hayro::kurbo::Point;
 
-use crate::attachments::{self, Attachment};
+use crate::attachments::{self, Attachment, PageAttachment};
 use crate::dest::{self, Destination};
 use crate::fields::{self, Field};
-use crate::layers::{self, Layer};
+use crate::layers::{self, Layer, Purpose};
 use crate::links::{self, Link, Note};
+use crate::metadata::{self, Metadata};
 use crate::outline::{self, OutlineItem};
-use crate::structure::{self, Structure};
+use crate::structure::{self, Id, Structure};
 use crate::text::PageText;
-use crate::{appearance, decrypted, encryption, labels, strings};
+use crate::{appearance, decrypted, encryption, labels, repairs, strings, tree};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenError {
@@ -59,8 +59,9 @@ pub struct Info {
     pub keywords: Option<String>,
     pub creator: Option<String>,
     pub producer: Option<String>,
-    pub created: Option<String>,
-    pub modified: Option<String>,
+    /// In seconds since 1970.
+    pub created: Option<i64>,
+    pub modified: Option<i64>,
     pub version: &'static str,
     /// Optimised for loading over a network ("Fast Web View").
     pub linearized: bool,
@@ -93,6 +94,8 @@ pub struct InitialView {
     pub layout: Option<PageLayout>,
     pub sidebar: SidebarMode,
     pub destination: Option<Destination>,
+    /// The document wants to be printed as soon as it's open.
+    pub print: bool,
 }
 
 /// An open document. Cheap to clone, and safe to share between threads.
@@ -101,17 +104,20 @@ pub struct Document {
     pdf: Arc<Pdf>,
     page_ids: Arc<HashMap<ObjectIdentifier, usize>>,
     password: Arc<str>,
-    /// The file as given, when `pdf` was read from a changed copy because only the attachments
-    /// are encrypted.
-    locked: Option<Arc<Vec<u8>>>,
+    /// The file as given.
+    file: Arc<Vec<u8>>,
+    /// `pdf` was read from a changed copy, because the attachments, and only they, are encrypted.
+    locked: bool,
     /// Made-up appearances to draw over each page, made when first needed.
     overlays: Arc<[OnceLock<Option<Box<Document>>>]>,
+    /// The named destinations, read when first needed.
+    destinations: Arc<OnceLock<HashMap<String, Destination>>>,
 }
 
 impl Document {
-    pub fn open(bytes: Vec<u8>, password: Option<&str>) -> Result<Self, OpenError> {
+    pub fn open(bytes: impl Into<Arc<Vec<u8>>>, password: Option<&str>) -> Result<Self, OpenError> {
         let given = password.unwrap_or_default();
-        let bytes = Arc::new(bytes);
+        let bytes = bytes.into();
         let mut result = load(bytes.clone(), given);
         if let Err(OpenError::WrongPassword) = result {
             let prepared = encryption::prepare(given);
@@ -119,14 +125,22 @@ impl Document {
                 result = load(bytes.clone(), &prepared);
             }
         }
-        let mut locked = None;
+        let mut locked = false;
         if let Err(OpenError::PasswordNeeded) = result
             && let Some(pdf) = encryption::without_attachments(&bytes)
         {
             result = Ok(pdf);
-            locked = Some(bytes);
+            locked = true;
         }
-        let pdf = result?;
+        let mut pdf = result?;
+        if !locked
+            && !encryption::is_encrypted(&bytes)
+            && let Some(repaired) = repairs::chinese_fonts(&pdf, &bytes)
+            && let Ok(repaired) = load(repaired, given)
+            && repaired.pages().len() == pdf.pages().len()
+        {
+            pdf = repaired;
+        }
         if pdf.pages().is_empty() {
             return Err(OpenError::Invalid);
         }
@@ -139,9 +153,11 @@ impl Document {
         let overlays = pdf.pages().iter().map(|_| OnceLock::new()).collect();
         Ok(Self {
             overlays,
+            destinations: Arc::default(),
             pdf: Arc::new(pdf),
             page_ids: Arc::new(page_ids),
             password: given.into(),
+            file: bytes,
             locked,
         })
     }
@@ -149,7 +165,7 @@ impl Document {
     /// Whether the document can be read but its attachments need a password. If so, open
     /// [`Self::bytes`] again with the password to read them.
     pub fn attachments_locked(&self) -> bool {
-        self.locked.is_some()
+        self.locked
     }
 
     /// Whether the file is encrypted, even if it opens without a password.
@@ -157,21 +173,50 @@ impl Document {
         encryption::is_encrypted(self.bytes())
     }
 
-    /// The file exactly as it was opened.
-    pub fn bytes(&self) -> &[u8] {
-        match &self.locked {
-            Some(original) => original,
-            None => self.pdf.data().as_ref(),
-        }
+    /// The file exactly as it was opened, without copying it.
+    pub fn data(&self) -> Arc<Vec<u8>> {
+        self.file.clone()
     }
 
-    /// The file as other programs can print it: without its encryption, if it has any.
-    pub fn printable(&self) -> Vec<u8> {
-        if self.is_encrypted() {
+    /// The file exactly as it was opened.
+    pub fn bytes(&self) -> &[u8] {
+        &self.file
+    }
+
+    /// The file as other programs can print it: without its encryption, if it has any, and with
+    /// the layers in `layers` showing.
+    pub fn printable(&self, layers: &HashSet<Id>) -> Vec<u8> {
+        let file = if self.is_encrypted() {
             decrypted::copy(self)
         } else {
             self.bytes().to_vec()
+        };
+        if *layers == layers::drawn_by_default(self) {
+            return file;
         }
+        let changed = Self::open(file.clone(), None)
+            .ok()
+            .and_then(|doc| layers::with_visibility(&doc, layers));
+        changed.unwrap_or(file)
+    }
+
+    /// Something to know the document by when it's opened again: what it says itself, or else a
+    /// number made from its beginning.
+    pub fn fingerprint(&self) -> String {
+        let id = encryption::id(self.bytes()).filter(|id| id.iter().any(|b| *b != 0));
+        id.unwrap_or_else(|| {
+            let head = &self.bytes()[..self.bytes().len().min(1024)];
+            // FNV-1a.
+            let mix =
+                |hash: u64, byte: &u8| (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3);
+            let hash = head.iter().fold(0xcbf2_9ce4_8422_2325, mix);
+            [hash, self.bytes().len() as u64]
+                .iter()
+                .flat_map(|n| n.to_be_bytes())
+                .collect()
+        })
+        .iter()
+        .fold(String::new(), |out, b| out + &format!("{b:02x}"))
     }
 
     pub fn page_count(&self) -> usize {
@@ -195,13 +240,42 @@ impl Document {
         attachments::read(self)
     }
 
+    /// The files attached to spots on a page.
+    pub fn page_attachments(&self, page: usize) -> Vec<PageAttachment> {
+        attachments::read_page(self, page)
+    }
+
     pub fn layers(&self) -> Vec<Layer> {
         layers::read(self)
     }
 
-    /// The same document drawn with only the given layers visible. Use it for rendering only:
-    /// it has no outline, labels or named destinations.
-    pub fn with_layers(&self, visible: &HashSet<(u32, i32)>) -> Option<Self> {
+    /// The layers to show at first, listed by [`Self::layers`] or not.
+    pub fn visible_layers(&self) -> HashSet<Id> {
+        layers::visible(self, Purpose::Display)
+    }
+
+    /// The layers to print, given those showing and those that the user has switched.
+    pub fn printed_layers(&self, showing: &HashSet<Id>, switched: &HashSet<Id>) -> HashSet<Id> {
+        let mut layers = layers::visible(self, Purpose::Print);
+        layers.retain(|l| !switched.contains(l));
+        layers.extend(showing.intersection(switched));
+        layers
+    }
+
+    /// Whether the document is drawn with these layers visible as it is, without
+    /// [`Self::with_layers`].
+    pub fn draws_layers(&self, visible: &HashSet<Id>) -> bool {
+        *visible == layers::drawn_by_default(self)
+    }
+
+    /// Sets of layers of which showing one should hide the others.
+    pub fn radio_groups(&self) -> Vec<Vec<Id>> {
+        layers::radio_groups(self)
+    }
+
+    /// The same document drawn with only the given layers visible. Use it for drawing and for the
+    /// text of pages only, as it may lack much of the rest.
+    pub fn with_layers(&self, visible: &HashSet<Id>) -> Option<Self> {
         let bytes = layers::with_visibility(self, visible)?;
         let changed = Self::open(bytes, Some(&self.password)).ok()?;
         (changed.page_count() == self.page_count()).then_some(changed)
@@ -237,31 +311,26 @@ impl Document {
     }
 
     pub fn info(&self) -> Info {
-        let Metadata {
-            creation_date,
-            modification_date,
-            title,
-            author,
-            subject,
-            keywords,
-            creator,
-            producer,
-        } = self.pdf.metadata();
+        let (info, xmp) = (self.pdf.metadata(), Metadata::read(self));
         let text = |bytes: Option<Box<[u8]>>| {
             bytes
                 .map(|b| strings::decode(&b).trim().to_owned())
                 .filter(|s| !s.is_empty())
         };
         let head = &self.bytes()[..self.bytes().len().min(1024)];
+        let date = |xmp: Option<String>, info: Option<DateTime>| {
+            xmp.and_then(|d| metadata::seconds(&d))
+                .or_else(|| info.and_then(unix_time))
+        };
         Info {
-            title: text(title),
-            author: text(author),
-            subject: text(subject),
-            keywords: text(keywords),
-            creator: text(creator),
-            producer: text(producer),
-            created: creation_date.map(format_date),
-            modified: modification_date.map(format_date),
+            title: xmp.title().or_else(|| text(info.title)),
+            author: xmp.get("dc:creator").or_else(|| text(info.author)),
+            subject: xmp.get("dc:subject").or_else(|| text(info.subject)),
+            keywords: xmp.get("pdf:keywords").or_else(|| text(info.keywords)),
+            creator: xmp.get("xmp:creatortool").or_else(|| text(info.creator)),
+            producer: xmp.get("pdf:producer").or_else(|| text(info.producer)),
+            created: date(xmp.get("xmp:createdate"), info.creation_date),
+            modified: date(xmp.get("xmp:modifydate"), info.modification_date),
             version: version_name(self.pdf.version()),
             linearized: head.windows(11).any(|w| w == b"/Linearized"),
         }
@@ -291,7 +360,7 @@ impl Document {
             _ => SidebarMode::Closed,
         };
         let destination = match catalog.get::<Object<'_>>("OpenAction") {
-            // Only a jump: opening a document must not follow a link or print.
+            // Only a jump: opening a document must not follow a link.
             Some(Object::Dict(action)) => action
                 .get::<Name<'_>>("S")
                 .filter(|s| s.as_ref() == b"GoTo")
@@ -303,7 +372,36 @@ impl Document {
             layout,
             sidebar,
             destination,
+            print: self.wants_printing(&catalog),
         }
+    }
+
+    /// Whether the document asks to be printed when opened, with a print action or a script that
+    /// calls `print()`. As in pdf.js without scripting, the rest of the script is ignored.
+    fn wants_printing(&self, catalog: &Dict<'_>) -> bool {
+        let prints = |action: &Dict<'_>| match action.get::<Name<'_>>("S").as_deref() {
+            Some(b"Named") => action
+                .get::<Name<'_>>("N")
+                .is_some_and(|n| n.as_ref() == b"Print"),
+            Some(b"JavaScript") => dest::script(action).is_some_and(|s| calls_print(&s)),
+            _ => false,
+        };
+        let mut found = catalog
+            .get::<Dict<'_>>("OpenAction")
+            .is_some_and(|a| prints(&a));
+        let scripts = catalog
+            .get::<Dict<'_>>("Names")
+            .and_then(|n| n.get::<Dict<'_>>("JavaScript"));
+        if let Some(scripts) = scripts {
+            tree::walk_names(&scripts, |_, action| {
+                found |= action.cast::<Dict<'_>>().is_some_and(|a| prints(&a));
+            });
+        }
+        found
+    }
+
+    pub(crate) fn destinations(&self) -> &HashMap<String, Destination> {
+        self.destinations.get_or_init(|| dest::read_all(self))
     }
 
     pub(crate) fn pdf(&self) -> &Pdf {
@@ -343,10 +441,6 @@ impl Document {
 
     pub(crate) fn root_id(&self) -> ObjectIdentifier {
         self.pdf.xref().root_id()
-    }
-
-    pub(crate) fn object_count(&self) -> usize {
-        self.pdf.len()
     }
 
     /// Converts a point from PDF user space to view space. A missing coordinate stays missing,
@@ -401,16 +495,34 @@ fn version_name(version: PdfVersion) -> &'static str {
     }
 }
 
-fn format_date(d: DateTime) -> String {
-    let zone = match (d.utc_offset_hour, d.utc_offset_minute) {
-        (0, 0) => "UTC".to_owned(),
-        (h, m) => {
-            let sign = if h < 0 || m < 0 { '-' } else { '+' };
-            format!("UTC{sign}{:02}:{:02}", h.unsigned_abs(), m.unsigned_abs())
-        }
-    };
-    format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} {zone}",
-        d.year, d.month, d.day, d.hour, d.minute, d.second
-    )
+fn unix_time(d: DateTime) -> Option<i64> {
+    let zone = i64::from(d.utc_offset_hour) * 60 + i64::from(d.utc_offset_minute);
+    let date = [
+        i64::from(d.year),
+        i64::from(d.month),
+        i64::from(d.day),
+        i64::from(d.hour),
+        i64::from(d.minute),
+        i64::from(d.second),
+    ];
+    metadata::unix_time(date, zone)
+}
+
+/// As `AutoPrintRegExp` of pdf.js's `web/ui_utils.js`.
+fn calls_print(script: &str) -> bool {
+    script.match_indices("print").any(|(at, word)| {
+        let is_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        !script[..at].ends_with(is_word) && script[at + word.len()..].trim_start().starts_with('(')
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calls_print;
+
+    #[test]
+    fn spots_scripts_that_print() {
+        assert!(calls_print("this.print(true);") && calls_print("print ()"));
+        assert!(!calls_print("blueprint(1)") && !calls_print("footprint; print"));
+    }
 }

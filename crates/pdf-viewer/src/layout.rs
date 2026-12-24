@@ -45,9 +45,17 @@ pub enum Zoom {
 
 impl Zoom {
     /// The scale for a page whose size at 100% is `page`.
-    pub fn resolve(self, page: (f32, f32), viewport: [f32; 2], spread: Spread) -> f32 {
+    pub fn resolve(
+        self,
+        page: (f32, f32),
+        viewport: [f32; 2],
+        scroll: Scroll,
+        spread: Spread,
+    ) -> f32 {
         let (w, h) = (page.0.max(1.0), page.1.max(1.0));
-        let across = if spread == Spread::None { w } else { 2.0 * w };
+        // Side by side in one row, pages don't have to share the window.
+        let shares = spread != Spread::None && scroll != Scroll::Horizontal;
+        let across = if shares { 2.0 * w } else { w };
         let width = (viewport[0] - SIDE_PADDING) / across;
         let height = (viewport[1] - 2.0 * GAP) / h;
         let scale = match self {
@@ -289,14 +297,33 @@ mod tests {
     #[test]
     fn auto_zoom_stops_at_125_percent() {
         let wide = [2000.0, 800.0];
-        assert_eq!(Zoom::Auto.resolve((600.0, 800.0), wide, Spread::None), 1.25);
         assert_eq!(
-            Zoom::PageWidth.resolve((600.0, 800.0), [640.0, 800.0], Spread::None),
+            Zoom::Auto.resolve((600.0, 800.0), wide, Scroll::Vertical, Spread::None),
+            1.25
+        );
+        assert_eq!(
+            Zoom::PageWidth.resolve(
+                (600.0, 800.0),
+                [640.0, 800.0],
+                Scroll::Vertical,
+                Spread::None
+            ),
             1.0
         );
         assert_eq!(
-            Zoom::PageFit.resolve((600.0, 780.0), [6400.0, 800.0], Spread::None),
+            Zoom::PageFit.resolve(
+                (600.0, 780.0),
+                [6400.0, 800.0],
+                Scroll::Vertical,
+                Spread::None
+            ),
             1.0
+        );
+        let width =
+            |scroll| Zoom::PageWidth.resolve((600.0, 800.0), [640.0, 800.0], scroll, Spread::Odd);
+        assert_eq!(
+            (width(Scroll::Vertical), width(Scroll::Horizontal)),
+            (0.5, 1.0)
         );
     }
 }

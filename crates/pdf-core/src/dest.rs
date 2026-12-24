@@ -1,8 +1,11 @@
 //! Destinations and actions, ported from `Catalog.parseDestDictionary` in pdf.js's
 //! `src/core/catalog.js`.
 
+use std::collections::{HashMap, HashSet, VecDeque};
+
 use hayro::hayro_syntax::object::{
-    Array, Dict, MaybeRef, Name, Object, Stream, String as PdfString,
+    Array, Dict, MaybeRef, Name, ObjRef, Object, ObjectIdentifier, Rect as PdfRect, Stream,
+    String as PdfString,
 };
 
 use crate::document::Document;
@@ -28,6 +31,8 @@ pub enum DestKind {
     Page,
     /// Fit the page's width, with `y` at the top.
     Width { y: Option<f32> },
+    /// Fit the page's width, as far down the page as now.
+    WidthHere,
     /// Fit the page's height, with `x` at the left.
     Height { x: Option<f32> },
     /// Fit a rectangle.
@@ -41,7 +46,26 @@ pub enum Action {
     Uri(String),
     /// Another file, as the document names it. The viewer shouldn't open it without asking.
     RemoteFile(String),
+    /// A file attached to this document, by its [`Attachment::key`](crate::Attachment::key).
+    Attachment(String),
+    SetLayers(SetLayers),
     Named(NamedAction),
+}
+
+/// Shows and hides layers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SetLayers {
+    /// What to do to which layers, in order.
+    pub changes: Vec<(LayerChange, (u32, i32))>,
+    /// Whether showing a layer hides the others of its [radio groups](crate::Document::radio_groups).
+    pub keep_radio_groups: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayerChange {
+    Show,
+    Hide,
+    Toggle,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,14 +83,24 @@ pub enum NamedAction {
 
 /// Reads the action or destination of an annotation or outline item.
 pub(crate) fn read_action(doc: &Document, dict: &Dict<'_>) -> Option<Action> {
-    let action = dict.get::<Dict<'_>>("A").or_else(|| {
+    let action = match (dict.get::<Dict<'_>>("A"), dict.get::<Object<'_>>("Dest")) {
+        (Some(action), _) => run(doc, &action),
+        // Some documents put an action here.
+        (None, Some(Object::Dict(action))) if action.contains_key("S") => run(doc, &action),
+        (None, Some(dest)) => read_dest(doc, &dest).map(Action::GoTo),
         // Additional actions: mouse down, else mouse up.
-        let extra = dict.get::<Dict<'_>>("AA")?;
-        extra.get("D").or_else(|| extra.get("U"))
-    });
-    let Some(action) = action else {
-        return read_dest(doc, &dict.get::<Object<'_>>("Dest")?).map(Action::GoTo);
+        (None, None) => dict.get::<Dict<'_>>("AA").and_then(|extra| {
+            let action = extra.get::<Dict<'_>>("D").or_else(|| extra.get("U"))?;
+            run(doc, &action)
+        }),
     };
+    action.or_else(|| {
+        let element = dict.get_ref("SE")?;
+        element_dest(doc, element).map(Action::GoTo)
+    })
+}
+
+fn run(doc: &Document, action: &Dict<'_>) -> Option<Action> {
     match action.get::<Name<'_>>("S")?.as_ref() {
         b"GoTo" => read_dest(doc, &action.get::<Object<'_>>("D")?).map(Action::GoTo),
         b"URI" => {
@@ -84,21 +118,132 @@ pub(crate) fn read_action(doc: &Document, dict: &Dict<'_>) -> Option<Action> {
                 _ => return None,
             };
             Some(match safe_url(&file) {
-                Some(url) => Action::Uri(url),
+                Some(url) => Action::Uri(match remote_dest(action) {
+                    Some(place) => {
+                        format!("{}#{place}", url.split('#').next().unwrap_or_default())
+                    }
+                    None => url,
+                }),
                 None => Action::RemoteFile(file),
             })
         }
-        b"Named" => read_named(action.get::<Name<'_>>("N")?.as_ref()).map(Action::Named),
-        b"JavaScript" => {
-            let script = match action.get::<Object<'_>>("JS")? {
-                Object::String(s) => strings::decode(s.as_bytes()),
-                Object::Stream(s) => stream_text(&s)?,
-                _ => return None,
-            };
-            url_from_script(&script).map(Action::Uri)
+        b"GoToE" => {
+            let target = action.get::<Dict<'_>>("T")?;
+            let is_child = target.get::<Name<'_>>("R")?.as_ref() == b"C";
+            let name = target.get::<PdfString<'_>>("N").filter(|_| is_child)?;
+            Some(Action::Attachment(strings::decode(name.as_bytes())))
         }
+        b"SetOCGState" => read_layer_changes(action).map(Action::SetLayers),
+        b"Named" => read_named(action.get::<Name<'_>>("N")?.as_ref()).map(Action::Named),
+        b"JavaScript" => url_from_script(&script(action)?).map(Action::Uri),
         _ => None,
     }
+}
+
+/// The script of a `JavaScript` action.
+pub(crate) fn script(action: &Dict<'_>) -> Option<String> {
+    match action.get::<Object<'_>>("JS")? {
+        Object::String(s) => Some(strings::decode(s.as_bytes())),
+        Object::Stream(s) => stream_text(&s),
+        _ => None,
+    }
+}
+
+/// The part of a web address that says where to go in the document it leads to.
+fn remote_dest(action: &Dict<'_>) -> Option<String> {
+    let escape = |name: &[u8]| {
+        let name = strings::decode(name);
+        name.replace('%', "%25").replace(' ', "%20")
+    };
+    match action.get::<Object<'_>>("D")? {
+        Object::Name(name) => Some(escape(name.as_ref())),
+        Object::String(name) => Some(escape(name.as_bytes())),
+        Object::Array(array) => match array.raw_iter().next()? {
+            MaybeRef::NotRef(Object::Number(page)) => Some(format!("page={}", page.as_i64() + 1)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn read_layer_changes(action: &Dict<'_>) -> Option<SetLayers> {
+    let mut change = None;
+    let mut changes = Vec::new();
+    for item in action.get::<Array<'_>>("State")?.raw_iter() {
+        match item {
+            MaybeRef::NotRef(Object::Name(name)) => {
+                change = Some(match name.as_ref() {
+                    b"ON" => LayerChange::Show,
+                    b"OFF" => LayerChange::Hide,
+                    b"Toggle" => LayerChange::Toggle,
+                    _ => return None,
+                });
+            }
+            MaybeRef::Ref(r) => {
+                if let Some(change) = change {
+                    changes.push((change, (r.obj_number, r.gen_number)));
+                }
+            }
+            MaybeRef::NotRef(_) => return None,
+        }
+    }
+    (!changes.is_empty()).then_some(SetLayers {
+        changes,
+        keep_radio_groups: action.get::<bool>("PreserveRB") != Some(false),
+    })
+}
+
+/// Where an element of the document's structure is (`#getDestFromStructElement`).
+fn element_dest(doc: &Document, element: ObjRef) -> Option<Destination> {
+    const MAX_VISITED: usize = 10_000;
+    let page_of = |dict: &Dict<'_>| doc.page_index(dict.get_ref("Pg")?.into());
+    let id = ObjectIdentifier::from(element);
+    let element = doc.object::<Dict<'_>>(id)?;
+
+    let below = || {
+        let mut seen = HashSet::from([id]);
+        let mut queue = VecDeque::from([element.clone()]);
+        while let Some(node) = queue.pop_front() {
+            if let Some(page) = page_of(&node) {
+                return Some(page);
+            }
+            let kids = match node.get::<Object<'_>>("K") {
+                Some(Object::Array(kids)) => kids.filter_iter::<Dict<'_>>().collect(),
+                Some(Object::Dict(kid)) => vec![kid],
+                _ => Vec::new(),
+            };
+            queue.extend(
+                kids.into_iter()
+                    .filter(|k| k.obj_id().is_none_or(|id| seen.insert(id))),
+            );
+            if seen.len() > MAX_VISITED {
+                return None;
+            }
+        }
+        None
+    };
+    let above = || {
+        let mut node = element.clone();
+        for _ in 0..40 {
+            node = node.get::<Dict<'_>>("P")?;
+            if let Some(page) = page_of(&node) {
+                return Some(page);
+            }
+        }
+        None
+    };
+    let page = below().or_else(above)?;
+    let area = element
+        .get::<Dict<'_>>("A")
+        .and_then(|a| a.get::<PdfRect>("BBox"));
+    let (x, y) = area.map_or((None, None), |r| {
+        doc.to_view(page, Some(r.x0 as f32), Some(r.y1 as f32))
+    });
+    let zoom = None;
+    Some(Destination {
+        page,
+        kind: DestKind::Point { x, y, zoom },
+    })
 }
 
 fn stream_text(stream: &Stream<'_>) -> Option<String> {
@@ -140,25 +285,43 @@ pub(crate) fn read_dest(doc: &Document, object: &Object<'_>) -> Option<Destinati
 }
 
 fn read_named_dest(doc: &Document, name: &[u8]) -> Option<Destination> {
-    let catalog = doc.catalog()?;
-    let mut found = None;
+    doc.destinations().get(&strings::decode(name)).copied()
+}
+
+/// Every named destination. The names are compared once decoded, as some documents spell them
+/// differently in different places.
+pub(crate) fn read_all(doc: &Document) -> HashMap<String, Destination> {
+    let mut out = HashMap::new();
+    let Some(catalog) = doc.catalog() else {
+        return out;
+    };
+    let mut add = |name: &[u8], value: &Object<'_>| {
+        let dest = match value {
+            Object::Array(array) => read_explicit(doc, array),
+            Object::Dict(dict) => dict
+                .get::<Array<'_>>("D")
+                .and_then(|array| read_explicit(doc, &array)),
+            // A name that leads to another name could loop.
+            _ => None,
+        };
+        if let Some(dest) = dest {
+            out.entry(strings::decode(name)).or_insert(dest);
+        }
+    };
     if let Some(dests) = catalog
         .get::<Dict<'_>>("Names")
         .and_then(|names| names.get::<Dict<'_>>("Dests"))
     {
-        tree::walk_names(&dests, |key, value| {
-            if found.is_none() && key.as_bytes() == name {
-                found = Some(value);
+        tree::walk_names(&dests, |name, value| add(name.as_bytes(), &value));
+    }
+    if let Some(dests) = catalog.get::<Dict<'_>>("Dests") {
+        for name in dests.keys() {
+            if let Some(value) = dests.get::<Object<'_>>(name.as_ref()) {
+                add(name.as_ref(), &value);
             }
-        });
+        }
     }
-    let found = found.or_else(|| catalog.get::<Dict<'_>>("Dests")?.get::<Object<'_>>(name))?;
-    match &found {
-        Object::Array(array) => read_explicit(doc, array),
-        Object::Dict(dict) => read_explicit(doc, &dict.get::<Array<'_>>("D")?),
-        // A name that leads to another name could loop.
-        _ => None,
-    }
+    out
 }
 
 fn read_explicit(doc: &Document, array: &Array<'_>) -> Option<Destination> {
@@ -184,8 +347,11 @@ fn read_explicit(doc: &Document, array: &Array<'_>) -> Option<Destination> {
                 DestKind::Point { x, y, zoom }
             }
             b"Fit" | b"FitB" => DestKind::Page,
-            b"FitH" | b"FitBH" => DestKind::Width {
-                y: to_view(None, number(1)).1,
+            b"FitH" | b"FitBH" => match items.get(1) {
+                Some(Object::Null(_)) => DestKind::WidthHere,
+                _ => DestKind::Width {
+                    y: to_view(None, number(1).filter(|y| *y >= 0.0)).1,
+                },
             },
             b"FitV" | b"FitBV" => DestKind::Height {
                 x: to_view(number(1), None).0,

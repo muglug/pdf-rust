@@ -1,8 +1,10 @@
 //! Name trees and number trees.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
-use hayro::hayro_syntax::object::{Array, Dict, FromObject, MaybeRef, Object, String as PdfString};
+use hayro::hayro_syntax::object::{
+    Array, Dict, FromObject, MaybeRef, Object, ObjectIdentifier, String as PdfString,
+};
 
 const MAX_DEPTH: usize = 32;
 
@@ -11,6 +13,7 @@ fn walk<'a, K: FromObject<'a>>(
     node: &Dict<'a>,
     leaf: &str,
     depth: usize,
+    seen: &mut HashSet<ObjectIdentifier>,
     visit: &mut impl FnMut(K, Object<'a>),
 ) {
     if depth > MAX_DEPTH {
@@ -18,7 +21,10 @@ fn walk<'a, K: FromObject<'a>>(
     }
     if let Some(kids) = node.get::<Array<'_>>("Kids") {
         for kid in kids.filter_iter::<Dict<'_>>() {
-            walk(&kid, leaf, depth + 1, visit);
+            // A tree that loops back on itself could otherwise take for ever.
+            if kid.obj_id().is_none_or(|id| seen.insert(id)) {
+                walk(&kid, leaf, depth + 1, seen, visit);
+            }
         }
     }
     if let Some(entries) = node.get::<Array<'_>>(leaf) {
@@ -35,11 +41,11 @@ fn walk<'a, K: FromObject<'a>>(
 }
 
 pub(crate) fn walk_names<'a>(root: &Dict<'a>, mut visit: impl FnMut(PdfString<'a>, Object<'a>)) {
-    walk(root, "Names", 0, &mut visit);
+    walk(root, "Names", 0, &mut HashSet::new(), &mut visit);
 }
 
 pub(crate) fn walk_numbers<'a>(root: &Dict<'a>, mut visit: impl FnMut(i32, Object<'a>)) {
-    walk(root, "Nums", 0, &mut visit);
+    walk(root, "Nums", 0, &mut HashSet::new(), &mut visit);
 }
 
 /// Looks up some keys of a number tree. All at once, as going through the tree means parsing it.

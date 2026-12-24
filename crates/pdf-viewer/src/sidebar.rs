@@ -1,15 +1,17 @@
 //! Thumbnails, outline, attachments and layers.
 
-use pdf_core::OutlineItem;
+use pdf_core::{Action, OutlineItem};
 use rune::{Cursor, El, Phase, ScrollSpec, Span, Tx, col, el, icon, rich, row, text};
-use rune_kit::{Checkbox, IconButton, IconButtonVariant, Kit};
+use rune_kit::{Button, ButtonVariant, Checkbox, IconButton, IconButtonVariant, Kit};
 
-use crate::app::{Open, Panel, THUMB_WIDTH, Viewer};
+use crate::app::{OUTLINE, Open, Panel, THUMB_WIDTH, THUMBS, Viewer};
 use crate::icons;
 use crate::view::THUMB_CELL;
 
 const LABEL_HEIGHT: f32 = 24.0;
-const ROW: f32 = 26.0;
+pub const ROW: f32 = 26.0;
+/// Shorter outlines are in the window as a whole, for the keyboard and screen readers.
+const LONG_OUTLINE: usize = 300;
 
 pub fn view(s: &Viewer, open: &Open, panel: Panel, k: &Kit) -> El {
     let tab = |to: Panel, icon: &'static rune::Icon, name: &str, enabled: bool| {
@@ -19,7 +21,7 @@ pub fn view(s: &Viewer, open: &Open, panel: Panel, k: &Kit) -> El {
             .help(name)
             .pressed(panel == to)
             .disabled(!enabled)
-            .on_press(move |s: &mut Viewer| s.panel = Some(to))
+            .on_press(move |s: &mut Viewer| s.show_panel(Some(to)))
             .build(k)
             .key(format!("panel-{to:?}"))
     };
@@ -53,9 +55,9 @@ pub fn view(s: &Viewer, open: &Open, panel: Panel, k: &Kit) -> El {
         ));
     let body = match panel {
         Panel::Thumbnails => thumbnails(s, open, k),
-        Panel::Outline => outline(open, k),
+        Panel::Outline => outline(s, open, k),
         Panel::Attachments => attachments(open, k),
-        Panel::Layers => layers(open, k),
+        Panel::Layers => layers(s, open, k),
     };
     let edge = el()
         .key("sidebar-edge")
@@ -85,58 +87,80 @@ pub fn view(s: &Viewer, open: &Open, panel: Panel, k: &Kit) -> El {
         .child(edge)
 }
 
-/// Rows of as many thumbnails as fit across.
+fn thumb_height(s: &Viewer, page: usize) -> f32 {
+    let (w, h) = s.page_size(page);
+    (THUMB_WIDTH * h / w).clamp(20.0, 400.0)
+}
+
+/// Where rows of thumbnails are, each with as many as fit across.
+pub struct ThumbRows {
+    pub across: usize,
+    count: usize,
+    pub tops: Vec<f32>,
+    pub heights: Vec<f32>,
+    pub total: f32,
+}
+
+impl ThumbRows {
+    pub fn new(s: &Viewer, open: &Open) -> Self {
+        let mut rows = Self {
+            across: ((s.panel_width / THUMB_CELL) as usize).max(1),
+            count: open.doc.page_count(),
+            tops: Vec::new(),
+            heights: Vec::new(),
+            total: 0.0,
+        };
+        for row in 0..rows.count.div_ceil(rows.across) {
+            let heights = rows.pages(row).map(|p| thumb_height(s, p));
+            let height = heights.fold(0.0, f32::max) + LABEL_HEIGHT + 12.0;
+            rows.tops.push(rows.total);
+            rows.heights.push(height);
+            rows.total += height;
+        }
+        rows
+    }
+
+    fn pages(&self, row: usize) -> std::ops::Range<usize> {
+        row * self.across..((row + 1) * self.across).min(self.count)
+    }
+
+    /// The rows that are at least partly between two heights.
+    fn within(&self, top: f32, bottom: f32) -> std::ops::Range<usize> {
+        let ends_above = |r: usize| self.tops[r] + self.heights[r] <= top;
+        let first = (0..self.tops.len())
+            .find(|r| !ends_above(*r))
+            .unwrap_or(self.tops.len());
+        let last = self.tops.partition_point(|t| *t < bottom);
+        first..last.max(first)
+    }
+
+    pub fn pages_within(&self, top: f32, bottom: f32) -> Vec<usize> {
+        self.within(top, bottom)
+            .flat_map(|r| self.pages(r))
+            .collect()
+    }
+}
+
 fn thumbnails(s: &Viewer, open: &Open, k: &Kit) -> El {
-    let across = ((s.panel_width / THUMB_CELL) as usize).max(1);
-    let count = open.doc.page_count();
-    let height = |page: usize| {
-        let (w, h) = s.page_size(page);
-        (THUMB_WIDTH * h / w).clamp(20.0, 400.0)
-    };
-    let rows: Vec<f32> = (0..count.div_ceil(across))
-        .map(|r| {
-            let pages = r * across..((r + 1) * across).min(count);
-            pages.map(height).fold(0.0, f32::max) + LABEL_HEIGHT + 12.0
-        })
-        .collect();
-    let tops: Vec<f32> = rows
-        .iter()
-        .scan(0.0, |y, h| {
-            let top = *y;
-            *y += h;
-            Some(top)
-        })
-        .collect();
-    let total: f32 = rows.iter().sum();
+    let rows = ThumbRows::new(s, open);
     let [top, view] = s.thumbs_scroll;
-    let mut sheet = el().key("thumb-sheet").w_full().h(total);
-    let near = |r: usize| tops[r] + rows[r] > top - view && tops[r] < top + 2.0 * view;
-    for r in (0..rows.len()).filter(|r| near(*r)) {
+    let mut sheet = el().key("thumb-sheet").w_full().h(rows.total);
+    for r in rows.within(top - view, top + 2.0 * view) {
         let mut line = row()
             .key(format!("thumbs-{r}"))
-            .absolute(0.0, tops[r])
+            .absolute(0.0, rows.tops[r])
             .w(s.panel_width)
-            .h(rows[r])
+            .h(rows.heights[r])
             .justify_center();
-        for page in r * across..((r + 1) * across).min(count) {
-            line = line.child(thumbnail(s, open, page, height(page), k));
+        for page in rows.pages(r) {
+            line = line.child(thumbnail(s, open, page, thumb_height(s, page), k));
         }
         sheet = sheet.child(line);
     }
-    el().key("thumbs")
+    el().key(THUMBS)
         .w_full()
         .scroll(ScrollSpec::default())
-        .on_scroll_offset_state(move |s: &mut Viewer, at, tx| {
-            let (top, bottom) = (at.offset[1], at.offset[1] + at.viewport[1]);
-            s.thumbs_scroll = [at.offset[1], at.viewport[1]];
-            let shown = (0..rows.len()).filter(|r| tops[*r] + rows[*r] > top && tops[*r] < bottom);
-            s.set_thumbs_in_view(
-                shown
-                    .flat_map(|r| r * across..((r + 1) * across).min(count))
-                    .collect(),
-            );
-            tx.instant();
-        })
+        .on_scroll_offset_state(|s: &mut Viewer, at, tx| s.thumbs_scrolled(at, tx))
         .child(sheet)
 }
 
@@ -182,98 +206,162 @@ fn thumbnail(s: &Viewer, open: &Open, page: usize, height: f32, k: &Kit) -> El {
         )
 }
 
-fn outline(open: &Open, k: &Kit) -> El {
-    let mut list = col()
-        .key("outline")
-        .w_full()
-        .py(4.0)
-        .scroll(ScrollSpec::default());
-    let mut rows = Vec::new();
-    outline_rows(open, &open.outline, &mut Vec::new(), k, &mut rows);
-    list = list.children(rows);
-    list
+/// An outline item that shows, as those it's under are expanded.
+pub struct OutlineRow<'a> {
+    pub path: Vec<usize>,
+    item: &'a OutlineItem,
+    expanded: bool,
 }
 
-fn outline_rows(
-    open: &Open,
-    items: &[OutlineItem],
-    path: &mut Vec<usize>,
-    k: &Kit,
-    out: &mut Vec<El>,
-) {
-    for (i, item) in items.iter().enumerate() {
-        path.push(i);
-        let expanded = item.open != open.toggled.contains(path);
-        let id = path
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(".");
-        let arrow = if item.children.is_empty() {
-            el().size(18.0, ROW)
-        } else {
-            let path = path.clone();
-            el().key(format!("outline-toggle-{id}"))
-                .size(18.0, ROW)
-                .center()
-                .role("button")
-                .label(if expanded { "Collapse" } else { "Expand" })
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut Viewer| {
-                    if let Some(open) = &mut s.doc
-                        && !open.toggled.remove(&path)
-                    {
-                        open.toggled.insert(path.clone());
-                    }
-                })
-                .child(
-                    icon(
-                        if expanded {
-                            &icons::DOWN
-                        } else {
-                            &icons::RIGHT
-                        },
-                        12.0,
-                    )
-                    .color(k.c.icon_muted),
-                )
-        };
-        let mut font = if item.bold { k.ty.ui_medium } else { k.ty.ui };
-        if item.bold {
-            font.weight = 700.0;
+pub fn outline_rows(open: &Open) -> Vec<OutlineRow<'_>> {
+    fn add<'a>(
+        open: &Open,
+        items: &'a [OutlineItem],
+        path: &mut Vec<usize>,
+        out: &mut Vec<OutlineRow<'a>>,
+    ) {
+        for (i, item) in items.iter().enumerate() {
+            path.push(i);
+            let expanded = Viewer::is_expanded(open, path, item);
+            out.push(OutlineRow {
+                path: path.clone(),
+                item,
+                expanded,
+            });
+            if expanded {
+                add(open, &item.children, path, out);
+            }
+            path.pop();
         }
-        let style = if item.italic {
-            vec![Span::new(0, item.title.len()).italic()]
-        } else {
-            Vec::new()
-        };
-        let title = rich(item.title.clone(), style)
-            .font(font)
-            .color(k.c.text_base)
-            .truncate();
-        let mut line = row()
-            .key(format!("outline-{id}"))
-            .w_full()
-            .h(ROW)
-            .center_y()
-            .child(el().w(4.0 + 12.0 * (path.len() - 1) as f32))
-            .child(arrow)
-            .child(title.grow(1.0).min_w(0.0))
-            .help(item.title.clone());
-        if let Some(action) = item.action.clone() {
-            line = line
-                .role("link")
-                .label(item.title.clone())
-                .hover(k.c.hover)
-                .cursor(Cursor::Pointer)
-                .on_press(move |s: &mut Viewer, tx: &mut Tx| s.follow(&action, tx));
-        }
-        out.push(line);
-        if expanded {
-            outline_rows(open, &item.children, path, k, out);
-        }
-        path.pop();
     }
+    let mut out = Vec::new();
+    add(open, &open.outline, &mut Vec::new(), &mut out);
+    out
+}
+
+fn outline(s: &Viewer, open: &Open, k: &Kit) -> El {
+    let button =
+        |key: &'static str, label: &str| Button::new(label).variant(ButtonVariant::Ghost).help(key);
+    let mut bar = row().px(8.0).gap(4.0).child(
+        button("Find the current page in the outline", "Current")
+            .on_press(|s: &mut Viewer, tx: &mut Tx| s.find_in_outline(tx))
+            .build(k)
+            .key("outline-current"),
+    );
+    if open.outline.iter().any(|i| !i.children.is_empty()) {
+        for (label, to) in [("Expand All", true), ("Collapse All", false)] {
+            bar = bar.child(
+                Button::new(label)
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |s: &mut Viewer| s.expand_outline(to))
+                    .build(k)
+                    .key(label),
+            );
+        }
+    }
+    let rows = outline_rows(open);
+    let [top, view] = s.outline_scroll;
+    let near = |i: usize| {
+        let y = i as f32 * ROW;
+        rows.len() <= LONG_OUTLINE || y + ROW > top - view && y < top + 2.0 * view.max(600.0)
+    };
+    let sheet = el()
+        .key("outline-sheet")
+        .w_full()
+        .h(rows.len() as f32 * ROW)
+        .children(
+            rows.iter()
+                .enumerate()
+                .filter(|(i, _)| near(*i))
+                .map(|(i, r)| outline_row(open, r, k).absolute(0.0, i as f32 * ROW)),
+        );
+    col().key("outline-panel").w_full().child(bar).child(
+        el().key(OUTLINE)
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .on_scroll_offset_state(|s: &mut Viewer, at, _| {
+                s.outline_scroll = [at.offset[1], at.viewport[1]];
+            })
+            .child(sheet),
+    )
+}
+
+fn outline_row(open: &Open, row_: &OutlineRow<'_>, k: &Kit) -> El {
+    let OutlineRow {
+        path,
+        item,
+        expanded,
+    } = row_;
+    let id: Vec<String> = path.iter().map(ToString::to_string).collect();
+    let id = id.join(".");
+    let arrow = if item.children.is_empty() {
+        el().size(18.0, ROW)
+    } else {
+        let path = path.clone();
+        el().key(format!("outline-toggle-{id}"))
+            .size(18.0, ROW)
+            .center()
+            .role("button")
+            .label(if *expanded { "Collapse" } else { "Expand" })
+            .cursor(Cursor::Pointer)
+            // With Shift, everything under it as well.
+            .on_press(move |s: &mut Viewer, tx: &mut Tx| {
+                s.toggle_outline(&path, tx.mods().shift);
+            })
+            .child(
+                icon(
+                    if *expanded {
+                        &icons::DOWN
+                    } else {
+                        &icons::RIGHT
+                    },
+                    12.0,
+                )
+                .color(k.c.icon_muted),
+            )
+    };
+    let mut font = if item.bold { k.ty.ui_medium } else { k.ty.ui };
+    if item.bold {
+        font.weight = 700.0;
+    }
+    let style = if item.italic {
+        vec![Span::new(0, item.title.len()).italic()]
+    } else {
+        Vec::new()
+    };
+    let title = rich(item.title.clone(), style)
+        .font(font)
+        .color(k.c.text_base)
+        .truncate();
+    let mut line = row()
+        .key(format!("outline-{id}"))
+        .w_full()
+        .h(ROW)
+        .center_y()
+        .child(el().w(4.0 + 12.0 * (path.len() - 1) as f32))
+        .child(arrow)
+        .child(title.grow(1.0).min_w(0.0))
+        .help(item.title.clone());
+    if open.outline_at.as_ref() == Some(path) {
+        line = line.fill(k.c.layer_02);
+    }
+    if let Some(action) = item.action.clone() {
+        let to = path.clone();
+        line = line
+            .role("link")
+            .label(item.title.clone())
+            .hover(k.c.hover)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut Viewer, tx: &mut Tx| {
+                if let (Some(open), Action::GoTo(_)) = (&mut s.doc, &action) {
+                    open.outline_at = Some(to.clone());
+                }
+                s.follow(&action, tx);
+            });
+    }
+    line
 }
 
 fn attachments(open: &Open, k: &Kit) -> El {
@@ -287,7 +375,10 @@ fn attachments(open: &Open, k: &Kit) -> El {
             .label(format!("Save {}", file.name))
             .hover(k.c.hover)
             .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut Viewer, tx: &mut Tx| s.save_attachment(i, tx))
+            .on_press({
+                let file = file.clone();
+                move |s: &mut Viewer, tx: &mut Tx| s.save_attachment(&file, tx)
+            })
             .child(
                 text(file.name.clone())
                     .font(k.ty.ui)
@@ -311,7 +402,7 @@ fn attachments(open: &Open, k: &Kit) -> El {
         .children(rows)
 }
 
-fn layers(open: &Open, k: &Kit) -> El {
+fn layers(s: &Viewer, open: &Open, k: &Kit) -> El {
     let rows = open.layers.iter().enumerate().map(|(i, layer)| {
         let name = match layer.id {
             Some(id) => Checkbox::new(open.shown_layers.contains(&id))
@@ -319,6 +410,13 @@ fn layers(open: &Open, k: &Kit) -> El {
                 .on_toggle(move |s: &mut Viewer| s.toggle_layer(id))
                 .build(k)
                 .key(format!("layer-{i}")),
+            // As pdf.js calls a group without a name.
+            None if layer.name.is_empty() => {
+                let name = "Additional Layers";
+                rich(name, vec![Span::new(0, name.len()).italic()])
+                    .font(k.ty.ui_medium)
+                    .color(k.c.text_base)
+            }
             None => text(layer.name.clone())
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base),
@@ -331,9 +429,17 @@ fn layers(open: &Open, k: &Kit) -> El {
             .child(el().w(12.0 + 14.0 * layer.depth as f32))
             .child(name)
     });
+    let reset = Button::new("Reset Layers")
+        .variant(ButtonVariant::Ghost)
+        .help("Go back to the layers the document showed at first")
+        .disabled(!s.can_reset_layers())
+        .on_press(|s: &mut Viewer| s.reset_layers())
+        .build(k)
+        .key("layers-reset");
     col()
         .key("layers")
         .w_full()
         .scroll(ScrollSpec::default())
+        .child(row().px(8.0).child(reset))
         .children(rows)
 }

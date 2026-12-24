@@ -1,17 +1,25 @@
 //! The password prompt and the document's properties.
 
+use chrono::{DateTime, Local, Locale};
 use rune::{El, Tx, col, row, text};
 use rune_kit::{Button, ButtonVariant, Dialog, Kit, TextInput};
 
 use crate::app::{Open, PASSWORD_INPUT, PasswordPrompt, Popup, Viewer};
 use crate::layout::CSS_UNITS;
 
-pub fn view(s: &Viewer, k: &Kit, layer: &mut Vec<El>) {
+/// How dates and sizes are written where the reader is.
+pub struct Region {
+    /// A language tag, such as `en-US`.
+    pub locale: String,
+    pub hours_24: bool,
+}
+
+pub fn view(s: &Viewer, region: &Region, k: &Kit, layer: &mut Vec<El>) {
     if let Some(prompt) = &s.password {
         password(prompt, k).build(k, layer);
     }
     if let (Some(Popup::Properties), Some(open)) = (s.popup, &s.doc) {
-        properties(s, open, k).build(k, layer);
+        properties(s, open, region, k).build(k, layer);
     }
 }
 
@@ -79,8 +87,12 @@ fn password(prompt: &PasswordPrompt, k: &Kit) -> Dialog {
         )
 }
 
-fn properties(s: &Viewer, open: &Open, k: &Kit) -> Dialog {
-    let info = open.doc.info();
+fn properties(s: &Viewer, open: &Open, region: &Region, k: &Kit) -> Dialog {
+    let info = open.info.clone();
+    let date = |seconds: i64| {
+        let date = DateTime::from_timestamp(seconds, 0)?;
+        Some(write_date(date.with_timezone(&Local), region))
+    };
     let (w, h) = s.page_size(open.current);
     let (w, h) = (w / CSS_UNITS / 72.0, h / CSS_UNITS / 72.0);
     let rows: Vec<(&str, Option<String>)> = vec![
@@ -90,13 +102,13 @@ fn properties(s: &Viewer, open: &Open, k: &Kit) -> Dialog {
         ("Author", info.author),
         ("Subject", info.subject),
         ("Keywords", info.keywords),
-        ("Created", info.created),
-        ("Modified", info.modified),
+        ("Created", info.created.and_then(date)),
+        ("Modified", info.modified.and_then(date)),
         ("Creator", info.creator),
         ("PDF producer", info.producer),
         ("PDF version", Some(info.version.to_string())),
         ("Page count", Some(open.doc.page_count().to_string())),
-        ("Page size", Some(paper(w, h))),
+        ("Page size", Some(paper(w, h, &region.locale))),
         (
             "Fast web view",
             Some(if info.linearized { "Yes" } else { "No" }.into()),
@@ -142,22 +154,54 @@ fn file_size(bytes: usize) -> String {
     }
 }
 
-/// A page size in inches, with the name of the paper if it has one.
-fn paper(w: f32, h: f32) -> String {
+/// A date and time in the usual form.
+fn write_date<Tz: chrono::TimeZone>(date: DateTime<Tz>, region: &Region) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    // "en-Latn-US" is "en_US" here, and a language alone won't do.
+    let mut parts = region.locale.split(['-', '_']);
+    let language = parts.next().unwrap_or_default();
+    let country = parts.rfind(|p| p.len() == 2).unwrap_or_default();
+    let locale =
+        Locale::try_from(format!("{language}_{country}").as_str()).unwrap_or(Locale::POSIX);
+    let time = if region.hours_24 {
+        "%H:%M:%S"
+    } else {
+        "%-I:%M:%S %p"
+    };
+    date.format_localized(&format!("%x, {time}"), locale)
+        .to_string()
+}
+
+/// A page size, given in inches, with the name of the paper if it has one. As `#parsePageSize` of
+/// pdf.js's `web/pdf_document_properties.js`.
+fn paper(w: f32, h: f32, locale: &str) -> String {
+    /// In millimetres.
     const NAMES: [(&str, f32, f32); 5] = [
-        ("Letter", 8.5, 11.0),
-        ("Legal", 8.5, 14.0),
-        ("A3", 11.69, 16.54),
-        ("A4", 8.27, 11.69),
-        ("A5", 5.83, 8.27),
+        ("Letter", 215.9, 279.4),
+        ("Legal", 215.9, 355.6),
+        ("A3", 297.0, 420.0),
+        ("A4", 210.0, 297.0),
+        ("A5", 148.0, 210.0),
     ];
-    let (short, long) = (w.min(h), w.max(h));
+    let (short, long) = (w.min(h) * 25.4, w.max(h) * 25.4);
     let name = NAMES
         .iter()
-        .find(|(_, a, b)| (a - short).abs() < 0.05 && (b - long).abs() < 0.05)
+        .find(|(_, a, b)| (a - short).abs() < 0.5 && (b - long).abs() < 0.5)
         .map_or(String::new(), |(name, ..)| format!("{name}, "));
     let way = if w > h { "landscape" } else { "portrait" };
-    format!("{w:.2} × {h:.2} in ({name}{way})")
+    let locale = locale.to_ascii_lowercase();
+    let in_inches =
+        ["en-us", "en-lr"].contains(&locale.as_str()) || locale.split('-').next() == Some("my");
+    let round = |v: f32, places: f32| (v * places).round() / places;
+    if in_inches {
+        let (w, h) = (round(w, 100.0), round(h, 100.0));
+        format!("{w} × {h} in ({name}{way})")
+    } else {
+        let (w, h) = (round(w * 25.4, 10.0), round(h * 25.4, 10.0));
+        format!("{w} × {h} mm ({name}{way})")
+    }
 }
 
 #[cfg(test)]
@@ -167,7 +211,23 @@ mod tests {
     #[test]
     fn describes_files_and_paper() {
         assert_eq!(file_size(2048), "2.0 KB (2048 bytes)");
-        assert_eq!(paper(8.5, 11.0), "8.50 × 11.00 in (Letter, portrait)");
-        assert_eq!(paper(11.69, 8.27), "11.69 × 8.27 in (A4, landscape)");
+        assert_eq!(paper(8.5, 11.0, "en-US"), "8.5 × 11 in (Letter, portrait)");
+        assert_eq!(
+            paper(11.69, 8.27, "en-GB"),
+            "296.9 × 210.1 mm (A4, landscape)"
+        );
+        assert_eq!(paper(1.0, 2.0, "de"), "25.4 × 50.8 mm (portrait)");
+    }
+
+    #[test]
+    fn writes_dates_as_the_reader_does() {
+        let date = DateTime::from_timestamp(1_589_452_215, 0).unwrap();
+        let write = |locale: &str, hours_24| {
+            let locale = locale.to_owned();
+            write_date(date, &Region { locale, hours_24 })
+        };
+        assert_eq!(write("en-US", false), "05/14/2020, 10:30:15 AM");
+        assert_eq!(write("de-DE", true), "14.05.2020, 10:30:15");
+        assert_eq!(write("xx", true), "05/14/20, 10:30:15");
     }
 }

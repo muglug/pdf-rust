@@ -33,18 +33,13 @@ fn is_ignorable_mark(c: char) -> bool {
     is_combining_mark(c) && !SIGNIFICANT_MARKS.contains(&u32::from(c))
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Norm {
-    c: char,
-    /// The source characters this came from.
-    start: u32,
-    end: u32,
-}
-
 /// A page's text prepared for searching. Building it is the expensive part, so keep it around.
 #[derive(Clone, Debug, Default)]
 pub struct SearchText {
-    norm: Vec<Norm>,
+    norm: Box<[char]>,
+    /// Where the source of a character isn't the one after the source of the character before it:
+    /// its index in `norm`, and that of its source.
+    jumps: Box<[(u32, u32)]>,
 }
 
 impl SearchText {
@@ -61,14 +56,16 @@ impl SearchText {
     fn build(text: &str, keep_hyphens: bool) -> Self {
         let source: Vec<char> = text.chars().collect();
         let mut norm = Vec::with_capacity(source.len());
+        let mut jumps = Vec::new();
+        let mut expected = 0;
         for (i, &c) in source.iter().enumerate() {
             let at = i as u32;
             let mut push = |c: char| {
-                norm.push(Norm {
-                    c,
-                    start: at,
-                    end: at + 1,
-                });
+                if at != expected {
+                    jumps.push((norm.len() as u32, at));
+                }
+                expected = at + 1;
+                norm.push(c);
             };
             match c {
                 '\n' if joins_without_space(&source, i) => {}
@@ -77,19 +74,32 @@ impl SearchText {
                 _ => normalize_char(c, &mut push),
             }
         }
-        Self { norm }
+        Self {
+            norm: norm.into(),
+            jumps: jumps.into(),
+        }
     }
 
     pub(crate) fn normalized(&self) -> String {
-        self.norm.iter().map(|n| n.c).collect()
+        self.norm.iter().collect()
+    }
+
+    /// The index of the source character that one in `norm` came from.
+    fn source(&self, at: usize) -> usize {
+        let at = at as u32;
+        let passed = self.jumps.partition_point(|(from, _)| *from <= at);
+        let (from, source) = match passed.checked_sub(1) {
+            Some(last) => self.jumps[last],
+            None => (0, 0),
+        };
+        (source + at - from) as usize
     }
 
     pub(crate) fn source_range(&self, range: Range<usize>) -> Range<usize> {
-        match self.norm.get(range).unwrap_or_default() {
-            [] => 0..0,
-            [only] => only.start as usize..only.end as usize,
-            [first, .., last] => first.start as usize..last.end as usize,
+        if range.is_empty() || range.end > self.norm.len() {
+            return 0..0;
         }
+        self.source(range.start)..self.source(range.end - 1) + 1
     }
 
     /// Every non-overlapping match, in reading order.
@@ -111,10 +121,10 @@ impl SearchText {
             }
             // Spaces that stand for line breaks shouldn't widen the highlight.
             let (mut first, mut last) = (from, end);
-            while last > first + 1 && self.norm[last - 1].c == ' ' {
+            while last > first + 1 && self.norm[last - 1] == ' ' {
                 last -= 1;
             }
-            while first + 1 < last && self.norm[first].c == ' ' {
+            while first + 1 < last && self.norm[first] == ' ' {
                 first += 1;
             }
             matches.push(self.source_range(first..last));
@@ -133,15 +143,15 @@ impl SearchText {
         if at == 0 || at >= self.norm.len() {
             return true;
         }
-        if is_combining_mark(self.norm[at].c) {
+        if is_combining_mark(self.norm[at]) {
             return false;
         }
         let base = self.norm[..at]
             .iter()
-            .rposition(|n| !is_combining_mark(n.c))
+            .rposition(|c| !is_combining_mark(*c))
             .unwrap_or(at - 1);
-        let before: String = self.norm[base..at].iter().map(|n| n.c).collect();
-        let pair = format!("{before}{}", self.norm[at].c);
+        let before: String = self.norm[base..at].iter().collect();
+        let pair = format!("{before}{}", self.norm[at]);
         pair.split_word_bounds()
             .next()
             .is_some_and(|word| word.len() == before.len())
@@ -224,7 +234,7 @@ impl Pattern {
                 tokens.push(Token::Char(c));
             }
         };
-        for c in query.trim().chars() {
+        for c in query.chars() {
             normalize_char(c, &mut push);
         }
         Self {
@@ -235,7 +245,7 @@ impl Pattern {
     }
 
     /// Matches the whole pattern starting exactly at `at`, returning the end.
-    fn match_at(&self, text: &[Norm], at: usize) -> Option<usize> {
+    fn match_at(&self, text: &[char], at: usize) -> Option<usize> {
         let mut i = at;
         for (n, token) in self.tokens.iter().enumerate() {
             match token {
@@ -246,7 +256,7 @@ impl Pattern {
                     let beside_punctuation = n > 0
                         && matches!(self.tokens[n - 1], Token::Punctuation(_))
                         && i > at
-                        && text[i - 1].c == ' ';
+                        && text[i - 1] == ' ';
                     if end == i && !beside_punctuation {
                         return None;
                     }
@@ -256,7 +266,7 @@ impl Pattern {
                     if n > 0 {
                         i = skip_spaces(text, i);
                     }
-                    if text.get(i)?.c != *c {
+                    if *text.get(i)? != *c {
                         return None;
                     }
                     i += 1;
@@ -265,16 +275,16 @@ impl Pattern {
                     }
                 }
                 Token::Char(c) => {
-                    if !self.same(text.get(i)?.c, *c) {
+                    if !self.same(*text.get(i)?, *c) {
                         return None;
                     }
                     i += 1;
                     if !self.match_diacritics {
-                        while text.get(i).is_some_and(|n| is_ignorable_mark(n.c)) {
+                        while text.get(i).is_some_and(|c| is_ignorable_mark(*c)) {
                             i += 1;
                         }
                     } else if !matches!(self.tokens.get(n + 1), Some(Token::Char(c)) if is_combining_mark(*c))
-                        && text.get(i).is_some_and(|n| is_ignorable_mark(n.c))
+                        && text.get(i).is_some_and(|c| is_ignorable_mark(*c))
                     {
                         // The page has an accent here that the query lacks.
                         return None;
@@ -290,8 +300,8 @@ impl Pattern {
     }
 }
 
-fn skip_spaces(text: &[Norm], mut i: usize) -> usize {
-    while text.get(i).is_some_and(|n| n.c == ' ') {
+fn skip_spaces(text: &[char], mut i: usize) -> usize {
+    while text.get(i).is_some_and(|c| *c == ' ') {
         i += 1;
     }
     i
@@ -405,5 +415,30 @@ mod tests {
         assert_eq!(plain("한국어", "한국"), ["한국"]);
         assert_eq!(plain("か\u{3099}", "か").len(), 1);
         assert_eq!(plain("が", "が"), ["が"]);
+    }
+
+    #[test]
+    fn spaces_around_the_query_count() {
+        let text = "trace, traces a\ntrace of data";
+        let count = |query: &str| find(text, query, SearchOptions::default()).len();
+        assert_eq!(
+            (count("trace"), count("trace "), count(" trace")),
+            (3, 1, 2)
+        );
+        assert_eq!(count(" a "), 1);
+    }
+
+    #[test]
+    fn matches_map_back_through_ligatures_and_joined_lines() {
+        let text = "e\u{fb03}cient com-\npute ½ x";
+        assert_eq!(
+            find(text, "efficient", SearchOptions::default()),
+            ["e\u{fb03}cient"]
+        );
+        assert_eq!(
+            find(text, "compute", SearchOptions::default()),
+            ["com-\npute"]
+        );
+        assert_eq!(find(text, "2 x", SearchOptions::default()), ["½ x"]);
     }
 }

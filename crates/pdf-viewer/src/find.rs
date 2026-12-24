@@ -12,6 +12,8 @@ type Matches = Vec<Range<usize>>;
 #[derive(Default)]
 pub struct Find {
     pub open: bool,
+    /// Matches are marked, and the rest looked for. The bar can be closed meanwhile.
+    pub active: bool,
     pub query: TextEdit,
     pub options: SearchOptions,
     pub highlight_all: bool,
@@ -21,6 +23,8 @@ pub struct Find {
     seeking: Option<Seek>,
     /// A step landed on a match that has yet to be shown.
     arrived: bool,
+    /// Settle on a match without scrolling to it.
+    quiet: bool,
     /// The last step went past an end of the document.
     pub wrapped: Option<Wrapped>,
     /// Every page was searched without a match.
@@ -53,7 +57,7 @@ pub enum Found {
 
 impl Find {
     pub fn is_active(&self) -> bool {
-        self.open && !self.query.text.is_empty()
+        self.active && !self.query.text.is_empty()
     }
 
     /// Forgets the matches but not the query, for a document whose text changed.
@@ -61,6 +65,8 @@ impl Find {
         self.pages.clear();
         self.current = None;
         self.seeking = None;
+        self.arrived = false;
+        self.quiet = false;
         self.wrapped = None;
         self.not_found = false;
     }
@@ -77,9 +83,28 @@ impl Find {
         }
     }
 
+    /// Searches again after the text of the document changed, without going anywhere.
+    pub fn refresh(&mut self, page: usize) {
+        let page = self.current.map_or(page, |(page, _)| page);
+        self.restart(page);
+        self.quiet = true;
+    }
+
+    /// Whether the current match has yet to be gone to.
+    pub fn is_arriving(&self) -> bool {
+        self.arrived
+    }
+
+    /// Leaves the current match, so that the next step starts from the page in view.
+    pub fn let_go(&mut self) {
+        self.current = None;
+    }
+
     /// Moves to the next or previous match.
     pub fn step(&mut self, back: bool, page: usize) {
         self.wrapped = None;
+        self.not_found = false;
+        self.quiet = false;
         let Some((at, index)) = self.current else {
             self.seeking = Some(Seek {
                 page,
@@ -162,7 +187,11 @@ impl Find {
                 let index = if seek.back { matches.len() - 1 } else { 0 };
                 self.current = Some((seek.page, index));
                 self.seeking = None;
-                return Some(Found::Match);
+                return Some(if std::mem::take(&mut self.quiet) {
+                    Found::Page
+                } else {
+                    Found::Match
+                });
             }
         }
         // The page being waited for comes first, then the rest for the count.
@@ -185,7 +214,7 @@ impl Find {
             .pages
             .get(page)
             .and_then(Option::as_ref)
-            .filter(|_| self.open);
+            .filter(|_| self.is_active());
         matches
             .into_iter()
             .flatten()
@@ -217,7 +246,7 @@ mod tests {
 
     fn finder(query: &str) -> Find {
         let mut find = Find {
-            open: true,
+            active: true,
             query: TextEdit::new(query),
             ..Find::default()
         };
@@ -277,6 +306,20 @@ mod tests {
         assert!(!find.not_found && find.is_searching());
         run(&mut find, &texts);
         assert!(find.not_found && !find.is_searching());
+    }
+
+    #[test]
+    fn refreshing_settles_on_a_match_without_going_there() {
+        let texts = pages(&["cat", "cat cat"]);
+        let mut find = finder("cat");
+        run(&mut find, &texts);
+        find.step(false, 0);
+        run(&mut find, &texts);
+        find.refresh(0);
+        while let Some(found) = find.advance(2, |p| texts.get(p)) {
+            assert!(!matches!(found, Found::Match));
+        }
+        assert_eq!((find.current, find.count()), (Some((1, 0)), (2, 3)));
     }
 
     #[test]

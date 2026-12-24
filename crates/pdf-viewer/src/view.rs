@@ -2,7 +2,7 @@
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
-use pdf_core::{Action, FieldKind, Rotation};
+use pdf_core::{Action, FieldKind, NamedAction, Rotation};
 use rune::{
     Color, Cursor, Cx, Drag, El, Key, LiveRegion, Phase, Shortcut, SystemContrast, TextStyle, Tx,
     col, el, oklcha, positioned_text, row, text, text_input,
@@ -67,12 +67,21 @@ pub fn view(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
         if s.find.open {
             main = main.child(find_bar(s, &k).absolute(8.0, 8.0));
         }
+        if let Some(opening) = s.opening.as_ref().filter(|o| o.slow && s.doc.is_some()) {
+            main = main.child(
+                opening_note(&opening.name, &k).absolute(16.0, (s.viewport[1] - 52.0).max(0.0)),
+            );
+        }
         root = root.child(body.child(main));
     }
     if let Some(notice) = &s.notice {
         root = root.child(notice_bar(notice, &k));
     }
-    dialogs::view(s, &k, &mut layer);
+    let region = dialogs::Region {
+        locale: cx.locale().unwrap_or("en-US").to_owned(),
+        hours_24: cx.uses_24_hour_time(),
+    };
+    dialogs::view(s, &region, &k, &mut layer);
     root.on_drop_files(|s: &mut Viewer, files, _| {
         if let Some(file) = files.first() {
             s.open_path(file);
@@ -325,11 +334,11 @@ pub fn toggle_sidebar(s: &mut Viewer, tx: &mut Tx) {
         return;
     }
     let has_outline = s.doc.as_ref().is_some_and(|d| !d.outline.is_empty());
-    s.panel = match s.panel {
+    s.show_panel(match s.panel {
         Some(_) => None,
         None if has_outline => Some(Panel::Outline),
         None => Some(Panel::Thumbnails),
-    };
+    });
     tx.instant();
 }
 
@@ -495,7 +504,7 @@ pub fn set_hand_tool(s: &mut Viewer, tx: &mut Tx) {
 }
 
 fn welcome(s: &Viewer, k: &Kit) -> El {
-    let message = if s.opening {
+    let message = if s.opening.is_some() {
         "Opening…"
     } else {
         "Drop a PDF here, or open one."
@@ -507,7 +516,7 @@ fn welcome(s: &Viewer, k: &Kit) -> El {
         .center()
         .gap(12.0)
         .child(text(message).font(k.ty.body).color(k.c.text_muted));
-    if !s.opening {
+    if s.opening.is_none() {
         out = out.child(
             Button::new("Open…")
                 .variant(ButtonVariant::Contrast)
@@ -517,6 +526,24 @@ fn welcome(s: &Viewer, k: &Kit) -> El {
         );
     }
     out
+}
+
+/// Says that another file is being opened while this one stays up.
+fn opening_note(name: &str, k: &Kit) -> El {
+    row()
+        .key("opening")
+        .role("status")
+        .live_region(LiveRegion::Polite)
+        .px(12.0)
+        .py(8.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .child(
+            text(format!("Opening {name}…"))
+                .font(k.ty.ui)
+                .color(k.c.text_base),
+        )
 }
 
 fn notice_bar(notice: &str, k: &Kit) -> El {
@@ -595,7 +622,18 @@ fn pages(s: &Viewer, k: &Kit) -> El {
         area = area.lang(lang);
     }
     if s.presenting.is_some() {
-        area.on_press(|s: &mut Viewer, tx: &mut Tx| _ = s.turn_page(1, tx))
+        area.on_press(|s: &mut Viewer, tx: &mut Tx| {
+            let by = if tx.mods().shift { -1 } else { 1 };
+            s.turn_page(by, tx);
+        })
+        .on_pointer_move_local(|s: &mut Viewer, _, tx| {
+            s.pointer_moves(tx);
+            tx.live_only();
+        })
+        .on_wheel(|s: &mut Viewer, e, tx| {
+            s.wheel_turns(&e, tx);
+            true
+        })
     } else if s.hand_tool {
         area.cursor(Cursor::Grab).on_drag(pan)
     } else {
@@ -611,7 +649,7 @@ fn pan(s: &mut Viewer, drag: &mut Drag, tx: &mut Tx) {
     }
     let [x, y] = drag.data_xy;
     let to = [x - (drag.x - drag.start_x), y - (drag.y - drag.start_y)];
-    s.scroll_to(to, tx);
+    s.scroll_by_hand(to, tx);
 }
 
 fn page_view(s: &Viewer, open: &Open, page: usize, [x, y, w, h]: [f32; 4], k: &Kit) -> El {
@@ -635,6 +673,14 @@ fn page_view(s: &Viewer, open: &Open, page: usize, [x, y, w, h]: [f32; 4], k: &K
                 .absolute(0.0, 0.0)
                 .size(w, h)
                 .pixels(&drawn.pixels),
+        );
+    } else if s.loading {
+        out = out.child(
+            el().key("loading")
+                .absolute(0.0, 0.0)
+                .size(w, h)
+                .center()
+                .child(text("Loading…").color(srgb(s.colors().map_or([90; 3], |c| c.text)))),
         );
     }
     let px = s.scale * CSS_UNITS;
@@ -736,6 +782,26 @@ fn page_view(s: &Viewer, open: &Open, page: usize, [x, y, w, h]: [f32; 4], k: &K
             note
         });
     }
+    for (i, attached) in content.contents.files.iter().enumerate() {
+        let [x, y, w, h] = s.on_page(page, attached.rect);
+        let file = attached.file.clone();
+        out = out.child(
+            el().key(format!("file-{i}"))
+                .absolute(x, y)
+                .size(w, h)
+                .role("button")
+                .label(format!("Save {}", file.name))
+                .help(if file.description.is_empty() {
+                    file.name.clone()
+                } else {
+                    format!("{}\n{}", file.name, file.description)
+                })
+                .cursor(Cursor::Pointer)
+                .hover(Color::srgba_u8(255, 255, 0, 50))
+                .press_on_return()
+                .on_press(move |s: &mut Viewer, tx: &mut Tx| s.save_attachment(&file, tx)),
+        );
+    }
     for (i, link) in content.contents.links.iter().enumerate() {
         // The structure has the first part of a link it knows.
         let have = usize::from(structured && content.access.links[i]);
@@ -822,6 +888,11 @@ impl Reading<'_> {
         let link_ = self.content.contents.links.get(link)?;
         let [x, y, w, h] = self.s.on_page(self.page, *link_.rects.get(part)?);
         let action = link_.action.clone();
+        // A click turns the page during a presentation, except on links within the document.
+        let leads_out = matches!(action, Action::Uri(_) | Action::RemoteFile(_));
+        if self.s.presenting.is_some() && leads_out {
+            return None;
+        }
         let name = describe(self.s, &action);
         let out = el()
             .key(format!("link-{link}-{part}"))
@@ -886,7 +957,20 @@ fn describe(s: &Viewer, action: &Action) -> String {
         Action::GoTo(to) => format!("Go to page {}", s.page_label(to.page)),
         Action::Uri(url) => url.clone(),
         Action::RemoteFile(name) => name.clone(),
-        Action::Named(name) => format!("{name:?}"),
+        Action::Attachment(name) => format!("Save {name}"),
+        Action::SetLayers(_) => "Show or hide layers".into(),
+        Action::Named(name) => match name {
+            NamedAction::NextPage => "Go to the next page",
+            NamedAction::PreviousPage => "Go to the previous page",
+            NamedAction::FirstPage => "Go to the first page",
+            NamedAction::LastPage => "Go to the last page",
+            NamedAction::Back => "Go back",
+            NamedAction::Forward => "Go forward",
+            NamedAction::Find => "Find in the document",
+            NamedAction::Print => "Print",
+            NamedAction::SaveAs => "Save a copy",
+        }
+        .into(),
     }
 }
 
@@ -1022,6 +1106,8 @@ pub fn on_key(s: &mut Viewer, e: &rune::KeyEvent, tx: &mut Tx) -> bool {
             Key::Command('p') => s.print(),
             Key::Command('[') => s.go(-1, tx),
             Key::Command(']') => s.go(1, tx),
+            Key::Up if s.doc.is_some() => s.go_to_page(0, tx),
+            Key::Down if s.doc.is_some() => s.go_to_page(usize::MAX, tx),
             _ => return false,
         }
         return true;
@@ -1039,22 +1125,28 @@ pub fn on_key(s: &mut Viewer, e: &rune::KeyEvent, tx: &mut Tx) -> bool {
         .doc
         .as_ref()
         .is_some_and(|d| d.layout.size[1] <= s.viewport[1] + 1.0);
-    let by_page = s.scroll == Scroll::Page && fits_down;
+    // With one page to a window, scrolling means turning the page.
+    let whole = presenting || s.zoom == Zoom::PageFit;
+    let (turns_across, turns_down) = (whole || fits_across, whole || fits_down);
+    let by_page = whole || s.scroll == Scroll::Page && fits_down;
+    let [x, y] = s.offset;
     match &e.key {
         Key::Escape if presenting => s.toggle_presentation(tx),
-        Key::Escape if s.find.open => s.close_find(tx),
+        Key::Escape if s.find.open || s.find.active => s.close_find(tx),
         Key::BrowserBack => s.go(-1, tx),
         Key::BrowserForward => s.go(1, tx),
         Key::Left if alt => s.go(-1, tx),
         Key::Right if alt => s.go(1, tx),
-        Key::Left if fits_across => _ = s.turn_page(-1, tx),
-        Key::Right if fits_across => _ = s.turn_page(1, tx),
-        Key::Up | Key::PageUp | Key::Backspace if by_page => _ = s.turn_page(-1, tx),
-        Key::Down | Key::PageDown | Key::Enter if by_page => _ = s.turn_page(1, tx),
-        Key::Left => s.scroll_to([s.offset[0] - 40.0, s.offset[1]], tx),
-        Key::Right => s.scroll_to([s.offset[0] + 40.0, s.offset[1]], tx),
-        Key::Up => s.scroll_to([s.offset[0], s.offset[1] - 40.0], tx),
-        Key::Down => s.scroll_to([s.offset[0], s.offset[1] + 40.0], tx),
+        Key::Left if turns_across => _ = s.turn_page(-1, tx),
+        Key::Right if turns_across => _ = s.turn_page(1, tx),
+        Key::Up | Key::PageUp if turns_down => _ = s.turn_page(-1, tx),
+        Key::Down | Key::PageDown if turns_down => _ = s.turn_page(1, tx),
+        Key::Backspace if by_page => _ = s.turn_page(-1, tx),
+        Key::Enter if by_page => _ = s.turn_page(if shift { -1 } else { 1 }, tx),
+        Key::Left => s.scroll_by_hand([x - 40.0, y], tx),
+        Key::Right => s.scroll_by_hand([x + 40.0, y], tx),
+        Key::Up => s.scroll_by_hand([x, y - 40.0], tx),
+        Key::Down => s.scroll_by_hand([x, y + 40.0], tx),
         Key::PageUp => tx.scroll_page(PAGES, -1),
         Key::PageDown => tx.scroll_page(PAGES, 1),
         Key::Home => s.go_to_page(0, tx),

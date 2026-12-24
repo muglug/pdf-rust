@@ -1,5 +1,7 @@
 //! Opens every password-protected document among pdf.js's test files.
 
+use std::collections::HashSet;
+
 use pdf_core::{Document, OpenError, Rotation, Session};
 
 fn read(name: &str) -> Vec<u8> {
@@ -40,7 +42,8 @@ fn asks_for_a_password_and_takes_the_right_one() {
             .unwrap();
         assert!(drawn.rgba.iter().any(|v| *v != 255), "{name} is blank");
         // What is sent to the printer looks the same, and needs no password.
-        let plain = Document::open(doc.printable(), None).unwrap();
+        let layers = doc.printed_layers(&doc.visible_layers(), &HashSet::new());
+        let plain = Document::open(doc.printable(&layers), None).unwrap();
         let printed = Session::new(&plain)
             .render(0, 1.0, Rotation::None, None)
             .unwrap();
@@ -90,8 +93,9 @@ fn layers_can_be_switched_in_encrypted_documents() {
         ("issue19484_2.pdf", None),
     ] {
         let doc = Document::open(read(name), password).unwrap();
-        let on = doc.layers().iter().filter_map(|l| l.id).collect();
-        let changed = doc.with_layers(&on).unwrap_or_else(|| panic!("{name}"));
+        let changed = doc
+            .with_layers(&doc.visible_layers())
+            .unwrap_or_else(|| panic!("{name}"));
         let text = |doc: &Document| Session::new(doc).text(0).unwrap();
         assert_eq!(text(&changed).is_empty(), text(&doc).is_empty(), "{name}");
     }

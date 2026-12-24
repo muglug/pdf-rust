@@ -8,17 +8,23 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use pdf_core::{
-    Action, Attachment, DestKind, Destination, Document, InitialView, Layer, NamedAction,
-    OpenError, OutlineItem, PageLayout, Rect, Region, Rotation, SidebarMode,
+    Action, Attachment, DestKind, Destination, Document, Info, InitialView, Layer, LayerChange,
+    NamedAction, OpenError, OutlineItem, PageLayout, Rect, Region, Rotation, SearchText, SetLayers,
+    SidebarMode,
 };
-use rune::{FileDialogOptions, LiveRegion, Pixels, PositionedText, ScrollPos, TextEdit, Tx, Waker};
+use rune::{
+    FileDialogOptions, LiveRegion, Pixels, PointerMode, PositionedText, ScrollPos, TextEdit, Tx,
+    WakeKey, Waker, WheelEvent,
+};
 
 use crate::access;
 use crate::find::{Find, Found};
 use crate::layout::{
     CSS_UNITS, Layout, MAX_ZOOM, MIN_ZOOM, Scroll, Spread, Zoom, overlap, step_zoom,
 };
-use crate::worker::{Contents, Job, Message, PageColors, Pool, Shot};
+use crate::places::{self, View};
+use crate::sidebar;
+use crate::worker::{Contents, Job, LayerId, Loaded, Message, PageColors, Pool, Shot, add_files};
 
 /// Key of the element that scrolls the pages.
 pub const PAGES: &str = "pages";
@@ -41,7 +47,29 @@ const MAX_PAGE_PIXELS: f32 = 16_000_000.0;
 const MAX_SIDE: f32 = 8192.0;
 /// Drawn pages kept beyond the ones in view.
 const KEPT_PAGES: usize = 10;
+/// Pages whose contents are kept, for links and selecting. Of others only the text to search is.
+const KEPT_CONTENTS: usize = 40;
+/// Pages to have searched next, asked for in one go.
+const SEARCH_AHEAD: usize = 32;
 pub const THUMB_WIDTH: f32 = 126.0;
+pub const THUMBS: &str = "thumbs";
+pub const OUTLINE: &str = "outline";
+
+/// A page that takes longer than this to draw isn't drawn again at each step of zooming, only
+/// once that has [settled](SETTLE).
+const SLOW: Duration = Duration::from_millis(50);
+const SETTLE: Duration = Duration::from_millis(250);
+/// How long to wait before saying that something is loading.
+const PATIENCE: Duration = Duration::from_millis(400);
+/// How long the pointer shows after moving during a presentation.
+const POINTER_SHOWS: Duration = Duration::from_secs(3);
+/// How long the reader has to stay in a place for it to be written down.
+const SAVE_AFTER: Duration = Duration::from_secs(1);
+
+const WAKE_ZOOM: WakeKey = WakeKey::new(1);
+const WAKE_BUSY: WakeKey = WakeKey::new(2);
+const WAKE_POINTER: WakeKey = WakeKey::new(3);
+const WAKE_SAVE: WakeKey = WakeKey::new(4);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
@@ -71,10 +99,23 @@ pub struct Viewer {
     pub waker: Option<Waker>,
     pool: Pool,
     inbox: Receiver<Message>,
+    /// The number last given to a document or a request.
+    last_ticket: u64,
+    /// That of the work on the open document. Results with another are out of date.
     ticket: u64,
 
     pub doc: Option<Open>,
-    pub opening: bool,
+    /// The file being opened, while the document before it stays open.
+    pub opening: Option<Opening>,
+    /// That of the attempt to unlock attachments.
+    unlocking: Option<u64>,
+    /// Hands a file and its name to the system for printing.
+    pub printer: fn(Vec<u8>, String) -> Result<(), String>,
+    /// Where to keep [`places`], if anywhere.
+    pub places: Option<PathBuf>,
+    /// What was last written there, or is about to be, and when.
+    left: Option<View>,
+    save_at: Option<Instant>,
     /// Something went wrong and the user should know.
     pub notice: Option<String>,
     pub password: Option<PasswordPrompt>,
@@ -96,18 +137,47 @@ pub struct Viewer {
     pub system_colors: Cell<Option<PageColors>>,
     applied_colors: Option<PageColors>,
     /// What to go back to when leaving presentation mode.
-    pub presenting: Option<(Zoom, Scroll, Spread, usize)>,
+    pub presenting: Option<(Zoom, Scroll, Spread)>,
+    wheel: Wheel,
+    /// When the pointer last moved during a presentation, until it's hidden.
+    pointer_moved: Option<Instant>,
     pub page_input: TextEdit,
     pub find: Find,
 
     pub offset: [f32; 2],
     pub viewport: [f32; 2],
     device_scale: f32,
-    /// The file being opened.
-    pending_path: Option<PathBuf>,
+    /// When the zoom last changed, until pages that are slow to draw have been asked for again.
+    zoomed: Option<Instant>,
+    /// Since when a page in view has had nothing to show.
+    blank_since: Option<Instant>,
+    /// It has been long enough to say so.
+    pub loading: bool,
     thumbs_in_view: Vec<usize>,
     /// Offset and height of the thumbnail list.
     pub thumbs_scroll: [f32; 2],
+    /// Offset and height of the outline.
+    pub outline_scroll: [f32; 2],
+    /// Bring the current page's thumbnail into view once the size of the list is known.
+    follow_thumbs: bool,
+}
+
+/// A file being opened.
+pub struct Opening {
+    ticket: u64,
+    pub name: String,
+    path: Option<PathBuf>,
+    since: Instant,
+    /// It has been long enough to say so.
+    pub slow: bool,
+}
+
+/// Turning the wheel during a presentation, as `#mouseWheel` of pdf.js's
+/// `web/pdf_presentation_mode.js`.
+#[derive(Default)]
+struct Wheel {
+    turned: Option<Instant>,
+    sum: f32,
 }
 
 pub struct PasswordPrompt {
@@ -124,14 +194,18 @@ pub enum Purpose {
         bytes: Arc<Vec<u8>>,
         path: Option<PathBuf>,
     },
-    /// Save an attachment, by its index. The document itself is open already.
-    Attachment(usize),
+    /// Save an attachment, by its key. The document itself is open already.
+    Attachment(String),
 }
 
 /// A document and everything worked out about it so far.
 pub struct Open {
     pub doc: Document,
+    /// The document as drawn, which may be a copy with other layers.
+    shown: Document,
     pub name: String,
+    pub info: Info,
+    fingerprint: String,
     pub labels: Option<Vec<String>>,
     /// The language it's in, for screen readers to pronounce it right.
     pub lang: Option<String>,
@@ -142,11 +216,21 @@ pub struct Open {
     /// The attachments need a password that hasn't been given yet.
     pub locked: bool,
     pub layers: Vec<Layer>,
-    pub shown_layers: HashSet<(u32, i32)>,
+    pub shown_layers: HashSet<LayerId>,
+    first_layers: HashSet<LayerId>,
+    /// Those the user has switched, which are to be printed as they are.
+    switched_layers: HashSet<LayerId>,
+    radio_groups: Vec<Vec<LayerId>>,
+    /// The outline item for the page in view, when last asked for.
+    pub outline_at: Option<Vec<usize>>,
 
     pub layout: Layout,
     pub current: usize,
+    /// The page the thumbnails were last scrolled for.
+    followed: usize,
     pub pages: HashMap<usize, Page>,
+    /// What to search, for every page read so far.
+    pub words: HashMap<usize, SearchText>,
     pub drawn: HashMap<usize, Drawn>,
     pub details: HashMap<usize, Drawn>,
     pub thumbs: HashMap<usize, Drawn>,
@@ -156,13 +240,27 @@ pub struct Open {
     pub selection: Option<(usize, usize)>,
     /// The whole document is selected, drawn or not.
     pub all_selected: bool,
-    copying: bool,
+    /// The text of each page, while collecting it to copy.
+    copying: Option<Vec<Option<String>>>,
+    /// Pages that can't be drawn.
+    failed: HashSet<usize>,
+    /// Go to the current match once its page has been read.
+    match_waits: bool,
+    /// Print once the first page shows.
+    print: bool,
 
     /// Where to go once the size of the window is known.
-    start: Option<Destination>,
+    start: Option<Start>,
     history: Vec<Place>,
     /// Index of the entry in `history` that the user is at.
     at: usize,
+}
+
+/// Where to begin.
+enum Start {
+    At(Destination),
+    /// Where the reader left off.
+    Back(Place),
 }
 
 pub struct Page {
@@ -170,19 +268,23 @@ pub struct Page {
     pub access: Box<access::Page>,
     /// The selectable text, for the page upright.
     pub layer: PositionedText,
+    /// Its text may differ now that other layers show.
+    pub stale: bool,
 }
 
 pub struct Drawn {
     pub shot: Shot,
     pub pixels: Pixels,
+    /// How long it took.
+    took: Duration,
 }
 
 /// A point of the document, to return to: a page and how far across and down it, in page sizes.
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct Place {
-    page: usize,
-    x: f32,
-    y: f32,
+pub struct Place {
+    pub page: usize,
+    pub x: f32,
+    pub y: f32,
 }
 
 impl Viewer {
@@ -192,9 +294,16 @@ impl Viewer {
             waker: None,
             pool: Pool::new(send),
             inbox,
+            last_ticket: 0,
             ticket: 0,
             doc: None,
-            opening: false,
+            opening: None,
+            unlocking: None,
+            // Tests must neither print nor touch what the user's own viewer has written down.
+            printer: if cfg!(test) { |_, _| Ok(()) } else { print },
+            places: if cfg!(test) { None } else { places::file() },
+            left: None,
+            save_at: None,
             notice: None,
             password: None,
             panel: None,
@@ -212,14 +321,20 @@ impl Viewer {
             system_colors: Cell::new(None),
             applied_colors: None,
             presenting: None,
+            wheel: Wheel::default(),
+            pointer_moved: None,
             page_input: TextEdit::new("1"),
             find: Find::default(),
             offset: [0.0; 2],
             viewport: [0.0; 2],
             device_scale: 1.0,
-            pending_path: None,
+            zoomed: None,
+            blank_since: None,
+            loading: false,
             thumbs_in_view: Vec::new(),
             thumbs_scroll: [0.0; 2],
+            outline_scroll: [0.0; 2],
+            follow_thumbs: false,
         }
     }
 
@@ -236,12 +351,16 @@ impl Viewer {
             |n| n.to_string_lossy().into_owned(),
         );
         let path = path.to_owned();
-        self.begin_opening();
         self.password = None;
-        self.pending_path = Some(path.clone());
-        self.pool.open(self.ticket, name, None, move || {
+        let ticket = self.begin_opening(name.clone(), Some(path.clone()));
+        self.pool.open(ticket, name, None, move || {
             std::fs::read(path).map(Arc::new)
         });
+    }
+
+    fn next_ticket(&mut self) -> u64 {
+        self.last_ticket += 1;
+        self.last_ticket
     }
 
     pub fn ask_for_file(&mut self, tx: &mut Tx) {
@@ -253,11 +372,18 @@ impl Viewer {
         });
     }
 
-    fn begin_opening(&mut self) {
-        self.ticket += 1;
-        self.opening = true;
+    fn begin_opening(&mut self, name: String, path: Option<PathBuf>) -> u64 {
+        let ticket = self.next_ticket();
+        self.opening = Some(Opening {
+            ticket,
+            name,
+            path,
+            since: Instant::now(),
+            slow: false,
+        });
         self.notice = None;
         self.popup = None;
+        ticket
     }
 
     pub fn submit_password(&mut self) {
@@ -268,25 +394,30 @@ impl Viewer {
         let password = prompt.edit.text.to_string();
         match &mut prompt.purpose {
             Purpose::Open { bytes, path } => {
-                let bytes = bytes.clone();
-                self.pending_path = path.take();
-                self.begin_opening();
+                let (bytes, path) = (bytes.clone(), path.clone());
+                let ticket = self.begin_opening(name.clone(), path);
                 self.pool
-                    .open(self.ticket, name, Some(password), move || Ok(bytes));
+                    .open(ticket, name, Some(password), move || Ok(bytes));
             }
-            Purpose::Attachment(index) => {
-                let index = *index;
+            Purpose::Attachment(_) => {
+                let ticket = self.next_ticket();
                 if let Some(open) = &self.doc {
-                    self.pool
-                        .unlock(self.ticket, open.doc.clone(), index, password);
+                    self.unlocking = Some(ticket);
+                    let with_files = |(page, p): (&usize, &Page)| {
+                        (!p.contents.files.is_empty()).then_some(*page)
+                    };
+                    let pages = open.pages.iter().filter_map(with_files).collect();
+                    self.pool.unlock(ticket, open.doc.clone(), pages, password);
                 }
             }
         }
     }
 
+    /// Gives up on what needed the password. A document that was open stays so.
     pub fn cancel_password(&mut self) {
         self.password = None;
-        self.opening = false;
+        self.opening = None;
+        self.unlocking = None;
     }
 
     fn ask_for_password(&mut self, name: String, purpose: Purpose, tx: &mut Tx) {
@@ -299,80 +430,138 @@ impl Viewer {
         tx.focus(PASSWORD_INPUT, false);
     }
 
-    fn opened(&mut self, doc: Document, name: String, tx: &mut Tx) {
-        let view = doc.initial_view();
-        let layers = doc.layers();
-        let shown_layers = layers
-            .iter()
-            .filter(|l| l.visible)
-            .filter_map(|l| l.id)
-            .collect();
-        let info = doc.info();
+    fn opened(&mut self, loaded: Loaded, name: String, path: Option<PathBuf>, tx: &mut Tx) {
+        self.save_place();
+        if self.presenting.is_some() {
+            self.toggle_presentation(tx);
+        }
+        let Loaded {
+            doc,
+            shown,
+            info,
+            view,
+            labels,
+            lang,
+            outline,
+            attachments,
+            layers,
+            visible_layers,
+            radio_groups,
+            fingerprint,
+        } = loaded;
         let title = match info.title.as_deref().map(str::trim) {
             Some(title) if !title.is_empty() => format!("{title} – {name}"),
             _ => name.clone(),
         };
         tx.set_title(title);
-        tx.set_represented_file(self.pending_path.take());
+        tx.set_represented_file(path);
 
         self.password = None;
-        self.opening = false;
-        self.presenting = None;
-        self.rotation = Rotation::None;
-        self.zoom = Zoom::Auto;
+        self.unlocking = None;
+        self.zoomed = None;
         self.find.clear_results();
         self.thumbs_in_view.clear();
-        self.apply_initial_view(&view, &doc);
-        self.pool.set_document(self.ticket, Some(doc.clone()));
+        self.outline_scroll = [0.0; 2];
+        self.ticket = self.next_ticket();
+        self.pool
+            .set_document(self.ticket, doc.clone(), shown.clone());
         self.doc = Some(Open {
-            labels: doc.labels(),
-            lang: doc.language(),
-            outline: doc.outline(),
-            attachments: doc.attachments(),
+            labels,
+            lang,
+            outline,
             locked: doc.attachments_locked(),
+            attachments,
             layers,
-            shown_layers,
+            first_layers: visible_layers.clone(),
+            shown_layers: visible_layers,
+            switched_layers: HashSet::new(),
+            radio_groups,
+            outline_at: None,
             name,
+            info,
+            fingerprint,
             toggled: HashSet::new(),
             layout: Layout::default(),
             current: 0,
+            followed: 0,
             pages: HashMap::new(),
+            words: HashMap::new(),
             drawn: HashMap::new(),
             details: HashMap::new(),
             thumbs: HashMap::new(),
             mounted: Vec::new(),
             selection: None,
             all_selected: false,
-            copying: false,
-            start: Some(
-                view.destination
-                    .unwrap_or(Destination { page: 0, kind: TOP }),
-            ),
+            copying: None,
+            failed: HashSet::new(),
+            match_waits: false,
+            print: view.print,
+            start: None,
             history: Vec::new(),
             at: 0,
+            shown,
             doc,
         });
+        self.begin_at(&view);
         self.go_to_start(tx);
-        self.find.restart(0);
+        if self.find.open {
+            self.find.restart(self.current());
+        } else {
+            self.find.active = false;
+        }
     }
 
-    fn apply_initial_view(&mut self, view: &InitialView, doc: &Document) {
-        (self.scroll, self.spread) = match view.layout {
-            None | Some(PageLayout::OneColumn) => (Scroll::Vertical, Spread::None),
-            Some(PageLayout::SinglePage) => (Scroll::Page, Spread::None),
-            Some(PageLayout::TwoColumnLeft) => (Scroll::Vertical, Spread::Odd),
-            Some(PageLayout::TwoColumnRight) => (Scroll::Vertical, Spread::Even),
-            Some(PageLayout::TwoPageLeft) => (Scroll::Page, Spread::Odd),
-            Some(PageLayout::TwoPageRight) => (Scroll::Page, Spread::Even),
+    /// Shows the document as the reader left it, or else as it asks to be shown. As
+    /// `_initializePageLabels` and what follows it in pdf.js's `web/app.js`.
+    fn begin_at(&mut self, view: &InitialView) {
+        let Some(open) = &mut self.doc else { return };
+        self.left = self
+            .places
+            .as_deref()
+            .and_then(|file| places::load(file, &open.fingerprint));
+        let panel_was_open = self.panel.is_some();
+        let panel = if let Some(left) = &self.left {
+            (self.zoom, self.rotation) = (left.zoom, left.rotation);
+            (self.scroll, self.spread) = (left.scroll, left.spread);
+            open.start = Some(Start::Back(left.place));
+            left.panel
+        } else {
+            (self.zoom, self.rotation) = (Zoom::Auto, Rotation::None);
+            // Whatever the layout, pages scroll. A reader who only has one page to scroll could
+            // think that it's the only one.
+            self.scroll = Scroll::Vertical;
+            self.spread = match view.layout {
+                Some(PageLayout::TwoColumnLeft | PageLayout::TwoPageLeft) => Spread::Odd,
+                Some(PageLayout::TwoColumnRight | PageLayout::TwoPageRight) => Spread::Even,
+                Some(PageLayout::SinglePage | PageLayout::OneColumn) | None => Spread::None,
+            };
+            let top = Destination { page: 0, kind: TOP };
+            open.start = Some(Start::At(view.destination.unwrap_or(top)));
+            match view.sidebar {
+                SidebarMode::Outline => Some(Panel::Outline),
+                SidebarMode::Thumbnails => Some(Panel::Thumbnails),
+                SidebarMode::Attachments => Some(Panel::Attachments),
+                SidebarMode::Layers => Some(Panel::Layers),
+                // Keep the user's sidebar open.
+                SidebarMode::Closed => panel_was_open.then_some(Panel::Thumbnails),
+            }
         };
-        self.panel = match view.sidebar {
-            SidebarMode::Outline if !doc.outline().is_empty() => Some(Panel::Outline),
-            SidebarMode::Thumbnails => Some(Panel::Thumbnails),
-            SidebarMode::Attachments if !doc.attachments().is_empty() => Some(Panel::Attachments),
-            SidebarMode::Layers if !doc.layers().is_empty() => Some(Panel::Layers),
-            // Keep the user's sidebar open, but on a panel that has something in it.
-            _ => self.panel.map(|_| Panel::Thumbnails),
+        let is_empty = match panel {
+            None | Some(Panel::Thumbnails) => false,
+            Some(Panel::Outline) => open.outline.is_empty(),
+            Some(Panel::Attachments) => open.attachments.is_empty(),
+            Some(Panel::Layers) => open.layers.is_empty(),
         };
+        self.show_panel(if is_empty {
+            panel_was_open.then_some(Panel::Thumbnails)
+        } else {
+            panel
+        });
+    }
+
+    pub fn show_panel(&mut self, panel: Option<Panel>) {
+        self.panel = panel;
+        self.follow_thumbs = true;
     }
 
     fn go_to_start(&mut self, tx: &mut Tx) {
@@ -382,8 +571,20 @@ impl Viewer {
         let Some(start) = self.doc.as_mut().and_then(|d| d.start.take()) else {
             return;
         };
-        self.lay_out();
-        self.jump(start, tx);
+        match start {
+            Start::At(to) => {
+                self.lay_out();
+                self.jump(to, tx);
+            }
+            Start::Back(mut place) => {
+                place.page = place.page.min(self.page_count().saturating_sub(1));
+                if let Some(open) = &mut self.doc {
+                    open.current = place.page;
+                }
+                self.lay_out();
+                self.put(place, [0.0, 0.0], tx);
+            }
+        }
         if let Some(open) = &mut self.doc {
             open.history.clear();
             open.at = 0;
@@ -393,40 +594,55 @@ impl Viewer {
 
     pub fn save_copy(&mut self, tx: &mut Tx) {
         let Some(open) = &self.doc else { return };
-        let bytes = open.doc.clone();
-        save(tx, open.name.clone(), move || bytes.bytes().to_vec());
+        save(tx, open.name.clone(), open.doc.data());
     }
 
-    pub fn save_attachment(&mut self, index: usize, tx: &mut Tx) {
+    /// Saves an attachment, once it has been decrypted if need be.
+    pub fn save_attachment(&mut self, file: &Attachment, tx: &mut Tx) {
         let Some(open) = &self.doc else { return };
-        let Some(file) = open.attachments.get(index) else {
-            return;
-        };
         let name = file.name.clone();
-        match file.data.clone() {
-            Some(data) => save(tx, name, move || data),
-            None if open.locked => self.ask_for_password(name, Purpose::Attachment(index), tx),
+        // One found on a page before the password was given is in the list by now.
+        let known = || {
+            open.attachments
+                .iter()
+                .find(|a| a.key == file.key)?
+                .data
+                .clone()
+        };
+        match file.data.clone().or_else(known) {
+            Some(data) => save(tx, name, data),
+            None if open.locked => {
+                self.ask_for_password(name, Purpose::Attachment(file.key.clone()), tx);
+            }
             None => self.notice = Some(format!("Can’t decrypt {name}.")),
         }
     }
 
-    fn unlocked(&mut self, index: usize, result: Result<Vec<Attachment>, OpenError>, tx: &mut Tx) {
+    fn unlocked(&mut self, result: Result<(Document, Vec<Attachment>), OpenError>, tx: &mut Tx) {
         // Nobody is waiting any more if the prompt was cancelled.
         let Some(prompt) = &self.password else { return };
-        let (Purpose::Attachment(_), name) = (&prompt.purpose, prompt.name.clone()) else {
+        let (Purpose::Attachment(key), name) = (&prompt.purpose, prompt.name.clone()) else {
             return;
         };
+        let key = key.clone();
         match result {
-            Ok(attachments) => {
+            Ok((doc, attachments)) => {
                 self.password = None;
-                if let Some(open) = &mut self.doc {
-                    open.attachments = attachments;
-                    open.locked = false;
+                let ticket = self.next_ticket();
+                let Some(open) = &mut self.doc else { return };
+                self.ticket = ticket;
+                self.pool
+                    .set_document(ticket, doc.clone(), open.shown.clone());
+                let file = attachments.iter().find(|a| a.key == key).cloned();
+                open.attachments = attachments;
+                open.locked = false;
+                open.doc = doc;
+                if let Some(file) = file {
+                    self.save_attachment(&file, tx);
                 }
-                self.save_attachment(index, tx);
             }
             Err(OpenError::PasswordNeeded | OpenError::WrongPassword) => {
-                self.ask_for_password(name, Purpose::Attachment(index), tx);
+                self.ask_for_password(name, Purpose::Attachment(key), tx);
             }
             Err(e) => {
                 self.password = None;
@@ -437,10 +653,55 @@ impl Viewer {
 
     pub fn print(&mut self) {
         let Some(open) = &self.doc else { return };
-        let job = rune::print::PrintJob::pdf(open.doc.printable()).job_name(open.name.clone());
-        if let Err(e) = job.print() {
+        let layers = open
+            .doc
+            .printed_layers(&open.shown_layers, &open.switched_layers);
+        if let Err(e) = (self.printer)(open.doc.printable(&layers), open.name.clone()) {
             self.notice = Some(format!("Can’t print: {e}"));
         }
+    }
+
+    // Remembering the place
+
+    /// How the document would be shown again.
+    fn view_now(&self) -> Option<View> {
+        let open = self.doc.as_ref().filter(|d| d.start.is_none())?;
+        let mut place = self.place_at([0.0, 0.0])?;
+        let (zoom, scroll, spread) = match self.presenting {
+            Some(before) => {
+                place = Place {
+                    page: open.current,
+                    x: 0.0,
+                    y: 0.0,
+                };
+                before
+            }
+            None => (self.zoom, self.scroll, self.spread),
+        };
+        Some(View {
+            place,
+            zoom,
+            rotation: self.rotation,
+            panel: self.panel,
+            scroll,
+            spread,
+        })
+    }
+
+    /// Writes down the place where the reader is, if it has changed.
+    pub fn save_place(&mut self) {
+        self.save_at = None;
+        let (Some(file), Some(view)) = (&self.places, self.view_now()) else {
+            return;
+        };
+        if self.left.as_ref() == Some(&view) {
+            return;
+        }
+        if let Some(open) = &self.doc {
+            // Not worth bothering the reader with if it fails.
+            let _ = places::save(file, &open.fingerprint, &view);
+        }
+        self.left = Some(view);
     }
 
     // Layout and scrolling
@@ -459,9 +720,12 @@ impl Viewer {
     fn lay_out(&mut self) {
         let Some(open) = &self.doc else { return };
         let (current, count) = (open.current, open.doc.page_count());
-        self.scale = self
-            .zoom
-            .resolve(self.page_size(current), self.viewport, self.spread);
+        self.scale = self.zoom.resolve(
+            self.page_size(current),
+            self.viewport,
+            self.scroll,
+            self.spread,
+        );
         let sizes: Vec<_> = (0..count)
             .map(|i| {
                 let (w, h) = self.page_size(i);
@@ -508,15 +772,23 @@ impl Viewer {
         }
     }
 
-    pub fn scroll_to(&mut self, [x, y]: [f32; 2], tx: &mut Tx) {
-        let Some(open) = &self.doc else { return };
+    /// Scrolls the pages. Returns whether anything else on screen has to change.
+    pub fn scroll_to(&mut self, [x, y]: [f32; 2], tx: &mut Tx) -> bool {
+        let Some(open) = &self.doc else { return false };
         let limit = |v: f32, size: f32, view: f32| v.clamp(0.0, (size - view).max(0.0));
         self.offset = [
             limit(x, open.layout.size[0], self.viewport[0]),
             limit(y, open.layout.size[1], self.viewport[1]),
         ];
         tx.scroll_to_instant(PAGES, self.offset[0], self.offset[1]);
-        self.refresh(tx);
+        self.refresh(tx)
+    }
+
+    /// Scrolls in answer to the user, which most of the time leaves what is on the pages alone.
+    pub fn scroll_by_hand(&mut self, to: [f32; 2], tx: &mut Tx) {
+        if !self.scroll_to(to, tx) {
+            tx.live_only();
+        }
     }
 
     /// The scrolled area moved or changed size.
@@ -530,7 +802,11 @@ impl Viewer {
             if self.doc.as_ref().is_some_and(|d| d.start.is_some()) {
                 return self.go_to_start(tx);
             }
+            let scale = self.scale;
             self.lay_out();
+            if self.scale != scale {
+                self.zooming(tx);
+            }
             if let Some(place) = place {
                 self.put(place, anchor, tx);
             }
@@ -584,6 +860,7 @@ impl Viewer {
             open.current = current;
             changed = true;
         }
+        self.follow_page(tx);
         if !self.page_input.focused {
             let label = self.page_label(self.current());
             if self.page_input.text != label {
@@ -592,7 +869,93 @@ impl Viewer {
             }
         }
         self.request_work();
+        changed |= self.note_waiting(tx);
+        if self.places.is_some() && self.save_at.is_none() {
+            self.save_at = Some(Instant::now() + SAVE_AFTER);
+            tx.wake_after_key(WAKE_SAVE, SAVE_AFTER);
+        }
         changed
+    }
+
+    /// Notes what the reader is waiting for. Returns whether there is something new to say.
+    fn note_waiting(&mut self, tx: &mut Tx) -> bool {
+        let area = self.view_area();
+        let is_blank = self.doc.as_ref().is_some_and(|open| {
+            let in_view = open.layout.within(area);
+            in_view.iter().any(|p| !open.drawn.contains_key(p))
+        });
+        self.blank_since = is_blank.then(|| self.blank_since.unwrap_or_else(Instant::now));
+        let mut soonest = None;
+        let mut is_late = |since: Instant| {
+            let left = PATIENCE.saturating_sub(since.elapsed());
+            if !left.is_zero() {
+                soonest = Some(soonest.map_or(left, |s: Duration| s.min(left)));
+            }
+            left.is_zero()
+        };
+        let loading = self.blank_since.is_some_and(&mut is_late);
+        let mut changed = std::mem::replace(&mut self.loading, loading) != loading;
+        if let Some(opening) = &mut self.opening {
+            let slow = is_late(opening.since);
+            changed |= std::mem::replace(&mut opening.slow, slow) != slow;
+        }
+        if let Some(left) = soonest {
+            tx.wake_after_key(WAKE_BUSY, left);
+        }
+        changed
+    }
+
+    /// Keeps the thumbnails in step with the pages.
+    fn follow_page(&mut self, tx: &mut Tx) {
+        if let Some(open) = &mut self.doc
+            && open.followed != open.current
+        {
+            open.followed = open.current;
+            self.follow_thumb(tx);
+        }
+    }
+
+    /// Scrolls the thumbnails so that the current page's is among them.
+    fn follow_thumb(&mut self, tx: &mut Tx) {
+        if self.panel != Some(Panel::Thumbnails) {
+            return;
+        }
+        let [top, height] = self.thumbs_scroll;
+        let Some(open) = self.doc.as_ref().filter(|_| height > 0.0) else {
+            self.follow_thumbs = true;
+            return;
+        };
+        let rows = sidebar::ThumbRows::new(self, open);
+        let row = open.current / rows.across;
+        let (from, size) = (rows.tops[row], rows.heights[row]);
+        // Leave part of the next one showing.
+        let margin = (size / 3.0).min(((height - size) / 2.0).max(0.0));
+        let to = if from < top {
+            from - margin
+        } else if from + size > top + height {
+            from + size + margin - height
+        } else {
+            return;
+        };
+        let to = to.clamp(0.0, (rows.total - height).max(0.0));
+        self.thumbs_scroll[0] = to;
+        tx.scroll_to_instant(THUMBS, 0.0, to);
+    }
+
+    /// The thumbnail list scrolled or changed size.
+    pub fn thumbs_scrolled(&mut self, at: ScrollPos, tx: &mut Tx) {
+        self.thumbs_scroll = [at.offset[1], at.viewport[1]];
+        if std::mem::take(&mut self.follow_thumbs) {
+            self.follow_thumb(tx);
+        }
+        let [top, height] = self.thumbs_scroll;
+        let Some(open) = &self.doc else { return };
+        let pages = sidebar::ThumbRows::new(self, open).pages_within(top, top + height);
+        if self.thumbs_in_view != pages {
+            self.thumbs_in_view = pages;
+            self.request_work();
+        }
+        tx.instant();
     }
 
     pub fn current(&self) -> usize {
@@ -698,19 +1061,33 @@ impl Viewer {
         let has = |map: &HashMap<usize, Drawn>, shot: Shot| {
             map.get(&shot.page).is_some_and(|d| d.shot == shot)
         };
+        // Drawing at every size on the way to another zoom would hold up the one that counts.
+        let settling = self.zoomed.is_some();
+        let wait = |page: usize| {
+            let before = open.drawn.get(&page).filter(|d| d.shot.scale > 0.0);
+            settling && before.is_some_and(|d| d.took > SLOW)
+        };
+        let unread = |page: usize| open.pages.get(&page).is_none_or(|p| p.stale);
+        if open.match_waits
+            && let Some((page, _)) = self.find.current_match()
+            && unread(page)
+        {
+            jobs.push(Job::Contents(page));
+        }
         let in_view = open.layout.within(area);
         for &page in &in_view {
             let shot = self.page_shot(page);
-            if !has(&open.drawn, shot) {
+            if !has(&open.drawn, shot) && !wait(page) {
                 jobs.push(Job::Page(shot));
             }
-            if !open.pages.contains_key(&page) {
-                jobs.push(Job::Text(page));
+            if unread(page) {
+                jobs.push(Job::Contents(page));
             }
         }
         for &page in &in_view {
             if let Some(shot) = self.detail_shot(page)
                 && !has(&open.details, shot)
+                && !wait(page)
             {
                 jobs.push(Job::Page(shot));
             }
@@ -736,31 +1113,30 @@ impl Viewer {
         {
             let shot = self.page_shot(page);
             let kept = Some(page) == next || Some(page) == previous;
-            if kept && !has(&open.drawn, shot) {
+            if kept && !has(&open.drawn, shot) && !wait(page) {
                 jobs.push(Job::Page(shot));
             }
-            if !open.pages.contains_key(&page) {
-                jobs.push(Job::Text(page));
+            if unread(page) {
+                jobs.push(Job::Contents(page));
             }
         }
-        if self.find.is_active() || open.copying {
+        let searching = self.find.is_active();
+        if searching || open.copying.is_some() {
+            let needed = |page: usize| {
+                let to_copy = open.copying.as_ref().is_some_and(|c| c[page].is_none());
+                to_copy || searching && !open.words.contains_key(&page)
+            };
             let count = open.doc.page_count();
             let from = open.current;
             jobs.extend(
                 (0..count)
                     .map(|i| (from + i) % count)
-                    .filter(|p| !open.pages.contains_key(p))
+                    .filter(|p| needed(*p))
+                    .take(SEARCH_AHEAD)
                     .map(Job::Text),
             );
         }
         self.pool.want(jobs);
-    }
-
-    pub fn set_thumbs_in_view(&mut self, pages: Vec<usize>) {
-        if self.thumbs_in_view != pages {
-            self.thumbs_in_view = pages;
-            self.request_work();
-        }
     }
 
     /// Takes in finished background work. Returns whether anything changed.
@@ -773,10 +1149,27 @@ impl Viewer {
             self.applied_colors = self.colors();
             changed = true;
         }
-        if changed {
-            self.refresh(tx);
+        if self.zoomed.is_some_and(|at| at.elapsed() >= SETTLE) {
+            self.zoomed = None;
+            self.request_work();
+        }
+        changed |= if changed {
+            self.refresh(tx)
+        } else {
+            self.note_waiting(tx)
+        };
+        self.hide_pointer(tx);
+        if self.save_at.is_some_and(|at| at <= Instant::now()) {
+            self.save_place();
         }
         self.finish_copy(tx);
+        if let Some(open) = &mut self.doc
+            && open.print
+            && open.drawn.contains_key(&open.current)
+        {
+            open.print = false;
+            self.print();
+        }
         let started = Instant::now();
         while let Some(found) = self.advance_find() {
             changed = true;
@@ -799,56 +1192,73 @@ impl Viewer {
                 name,
                 bytes,
                 result,
-            } if ticket == self.ticket => {
-                self.opening = false;
+            } => {
+                let Some(opening) = self.opening.take_if(|o| o.ticket == ticket) else {
+                    return false;
+                };
                 match result {
-                    Ok(doc) => self.opened(doc, name, tx),
+                    Ok(loaded) => self.opened(*loaded, name, opening.path, tx),
                     Err(OpenError::PasswordNeeded | OpenError::WrongPassword) => {
-                        let path = self.pending_path.take();
+                        let path = opening.path;
                         self.ask_for_password(name, Purpose::Open { bytes, path }, tx);
                     }
                     Err(e) => self.fail(&name, &e.to_string()),
                 }
             }
-            Message::Unreadable { ticket, error } if ticket == self.ticket => {
-                self.opening = false;
-                let name = self.pending_path.take();
-                let name = name
-                    .as_deref()
-                    .and_then(Path::file_name)
-                    .unwrap_or_default();
-                self.fail(&name.to_string_lossy(), &error);
+            Message::Unreadable { ticket, error } => {
+                let Some(opening) = self.opening.take_if(|o| o.ticket == ticket) else {
+                    return false;
+                };
+                self.fail(&opening.name, &error);
             }
             Message::Drawn {
                 ticket,
                 job,
                 bitmap,
-            } if ticket == self.ticket => {
-                self.drawn(job, bitmap);
+                took,
+            } => {
+                self.pool.received(ticket, job);
+                if ticket != self.ticket {
+                    return false;
+                }
+                self.drawn(job, bitmap, took);
             }
             Message::Read {
                 ticket,
                 page,
                 contents,
                 access,
-            } if ticket == self.ticket => {
-                let layer = self.text_layer(page, &contents);
-                if let Some(open) = &mut self.doc {
-                    open.pages.insert(
-                        page,
-                        Page {
-                            contents,
-                            access,
-                            layer,
-                        },
-                    );
+            } => {
+                self.pool.received(ticket, Job::Contents(page));
+                if ticket != self.ticket {
+                    return false;
+                }
+                self.read(page, contents, access, tx);
+            }
+            Message::Text {
+                ticket,
+                page,
+                text,
+                search,
+            } => {
+                self.pool.received(ticket, Job::Text(page));
+                let Some(open) = self.doc.as_mut().filter(|_| ticket == self.ticket) else {
+                    return false;
+                };
+                open.words.insert(page, search);
+                if let Some(copying) = &mut open.copying {
+                    copying[page] = Some(text);
                 }
             }
-            Message::Unlocked {
+            Message::Unlocked { ticket, result } if self.unlocking == Some(ticket) => {
+                self.unlocking = None;
+                self.unlocked(result, tx);
+            }
+            Message::Layered {
                 ticket,
-                index,
-                result,
-            } if ticket == self.ticket => self.unlocked(index, result, tx),
+                visible,
+                shown,
+            } if ticket == self.ticket => self.layered(&visible, shown),
             // For a document that has since been replaced.
             _ => return false,
         }
@@ -858,15 +1268,56 @@ impl Viewer {
     fn fail(&mut self, name: &str, error: &str) {
         self.password = None;
         self.notice = Some(format!("Can’t open {name}: {error}."));
-        // The threads still hold the old document, under the old ticket.
-        if let Some(open) = &mut self.doc {
-            self.pool.set_document(self.ticket, Some(open.doc.clone()));
+    }
+
+    /// Takes in the contents of a page.
+    fn read(
+        &mut self,
+        page: usize,
+        mut contents: Box<Contents>,
+        access: Box<access::Page>,
+        tx: &mut Tx,
+    ) {
+        let layer = self.text_layer(page, &contents);
+        let Some(open) = &mut self.doc else { return };
+        if let Some(copying) = &mut open.copying {
+            copying[page] = Some(contents.text.text().to_owned());
+        }
+        add_files(&mut open.attachments, &contents.files);
+        open.words
+            .insert(page, std::mem::take(&mut contents.search));
+        open.pages.insert(
+            page,
+            Page {
+                contents,
+                access,
+                layer,
+                stale: false,
+            },
+        );
+        // Forget pages far from here. Selected ones stay mounted, and so aren't forgotten.
+        while open.pages.len() > open.mounted.len() + KEPT_CONTENTS {
+            let current = open.current;
+            let far = open.pages.keys().copied();
+            let far = far.filter(|p| *p != page && !open.mounted.contains(p));
+            let Some(far) = far.max_by_key(|p| p.abs_diff(current)) else {
+                break;
+            };
+            open.pages.remove(&far);
+        }
+        if open.match_waits && self.find.current_match().is_some_and(|(p, _)| p == page) {
+            self.show_match(tx);
         }
     }
 
-    fn drawn(&mut self, job: Job, bitmap: Option<pdf_core::Bitmap>) {
+    fn drawn(&mut self, job: Job, bitmap: Option<pdf_core::Bitmap>, took: Duration) {
         let area = self.view_area();
         let Some(open) = &mut self.doc else { return };
+        if let (Job::Page(shot), None) = (job, &bitmap)
+            && open.failed.insert(shot.page)
+        {
+            self.notice = Some("An error occurred while rendering the page.".into());
+        }
         let pixels = match bitmap {
             Some(b) => Pixels::from_rgba(b.width, b.height, b.rgba),
             // Show a blank page rather than trying again for ever.
@@ -878,12 +1329,12 @@ impl Viewer {
                 (false, None) => &mut open.drawn,
                 (false, Some(_)) => &mut open.details,
             };
-            map.insert(shot.page, Drawn { shot, pixels });
+            map.insert(shot.page, Drawn { shot, pixels, took });
         };
         match job {
             Job::Page(shot) => map(open, shot, false),
             Job::Thumbnail(shot) => map(open, shot, true),
-            Job::Text(_) => {}
+            Job::Contents(_) | Job::Text(_) => {}
         }
         // Forget images far from here; they are quick to draw again.
         let (current, in_view) = (open.current, open.layout.within(area));
@@ -895,6 +1346,12 @@ impl Viewer {
             };
             open.drawn.remove(&far);
         }
+    }
+
+    #[cfg(test)]
+    pub fn drawing_failed(&mut self, page: usize) {
+        let job = Job::Page(self.page_shot(page));
+        self.drawn(job, None, Duration::ZERO);
     }
 
     fn text_layer(&self, page: usize, contents: &Contents) -> PositionedText {
@@ -949,6 +1406,7 @@ impl Viewer {
             open.current = page;
         }
         self.page_input = TextEdit::new(self.page_label(page));
+        self.follow_page(tx);
         true
     }
 
@@ -976,13 +1434,14 @@ impl Viewer {
             return;
         };
         let size = (info.width, info.height);
+        let here = self.place_at([0.0, 0.0]);
         if let Some(open) = &mut self.doc {
             open.current = page;
         }
         let zoom = match to.kind {
             DestKind::Point { zoom, .. } => zoom.filter(|z| *z > 0.0).map(Zoom::Scale),
             DestKind::Page => Some(Zoom::PageFit),
-            DestKind::Width { .. } => Some(Zoom::PageWidth),
+            DestKind::Width { .. } | DestKind::WidthHere => Some(Zoom::PageWidth),
             DestKind::Height { .. } => Some(Zoom::PageHeight),
             DestKind::Area(area) => {
                 let (w, h) = self.rotation.size((area.w.max(1.0), area.h.max(1.0)));
@@ -999,6 +1458,12 @@ impl Viewer {
         let (x, y) = match to.kind {
             DestKind::Point { x, y, .. } => (x, y),
             DestKind::Page => (None, None),
+            DestKind::WidthHere => {
+                if let Some(here) = here {
+                    self.put(Place { page, ..here }, [0.0, 0.0], tx);
+                }
+                return;
+            }
             DestKind::Width { y } => (None, y),
             DestKind::Height { x } => (x, None),
             DestKind::Area(a) => (Some(a.x), Some(a.y)),
@@ -1082,6 +1547,17 @@ impl Viewer {
             Action::RemoteFile(name) => {
                 self.notice = Some(format!("This link opens another file: {name}"));
             }
+            Action::Attachment(name) => {
+                let files = self.doc.as_ref().map_or(&[][..], |d| &d.attachments);
+                let file = files.iter().find(|a| a.key == *name || a.name == *name);
+                match file.cloned() {
+                    Some(file) => self.save_attachment(&file, tx),
+                    None => {
+                        self.notice = Some(format!("This document has no attachment named {name}"));
+                    }
+                }
+            }
+            Action::SetLayers(change) => self.set_layers(change),
             Action::Named(named) => match named {
                 NamedAction::NextPage => _ = self.turn_page(1, tx),
                 NamedAction::PreviousPage => _ = self.turn_page(-1, tx),
@@ -1104,7 +1580,14 @@ impl Viewer {
             return;
         }
         self.zoom = zoom;
+        self.zooming(tx);
         self.rearrange(anchor, tx);
+    }
+
+    /// Puts off drawing pages that are slow to draw until the zoom settles.
+    fn zooming(&mut self, tx: &mut Tx) {
+        self.zoomed = Some(Instant::now());
+        tx.wake_after_key(WAKE_ZOOM, SETTLE);
     }
 
     pub fn zoom_by(&mut self, steps: i32, tx: &mut Tx) {
@@ -1158,15 +1641,19 @@ impl Viewer {
     pub fn toggle_presentation(&mut self, tx: &mut Tx) {
         let page = self.current();
         match self.presenting.take() {
-            Some((zoom, scroll, spread, _)) => {
+            Some((zoom, scroll, spread)) => {
                 (self.zoom, self.scroll, self.spread) = (zoom, scroll, spread);
+                self.pointer_moved = None;
+                tx.set_pointer_mode(PointerMode::FREE);
                 tx.set_full_screen(false);
             }
             None if self.doc.is_some() => {
-                self.presenting = Some((self.zoom, self.scroll, self.spread, page));
+                self.presenting = Some((self.zoom, self.scroll, self.spread));
                 (self.zoom, self.scroll, self.spread) = (Zoom::PageFit, Scroll::Page, Spread::None);
                 self.popup = None;
-                self.find.open = false;
+                (self.find.open, self.find.active) = (false, false);
+                self.wheel = Wheel::default();
+                self.pointer_moves(tx);
                 tx.clear_text_selection();
                 tx.set_full_screen(true);
             }
@@ -1175,6 +1662,61 @@ impl Viewer {
         self.lay_out();
         self.jump(Destination { page, kind: TOP }, tx);
         tx.instant();
+    }
+
+    /// The pointer shows for a while each time it moves during a presentation.
+    pub fn pointer_moves(&mut self, tx: &mut Tx) {
+        if self.presenting.is_none() {
+            return;
+        }
+        if self.pointer_moved.replace(Instant::now()).is_none() {
+            tx.set_pointer_mode(PointerMode::FREE);
+        }
+        tx.wake_after_key(WAKE_POINTER, POINTER_SHOWS);
+    }
+
+    fn hide_pointer(&mut self, tx: &mut Tx) {
+        if self.presenting.is_some()
+            && self
+                .pointer_moved
+                .take_if(|at| at.elapsed() >= POINTER_SHOWS)
+                .is_some()
+        {
+            tx.set_pointer_mode(PointerMode::hidden());
+        }
+    }
+
+    #[cfg(test)]
+    pub fn pointer_hidden(&self) -> bool {
+        self.presenting.is_some() && self.pointer_moved.is_none()
+    }
+
+    /// Turns pages with the wheel during a presentation.
+    pub fn wheel_turns(&mut self, e: &WheelEvent, tx: &mut Tx) {
+        const COOLDOWN: Duration = Duration::from_millis(50);
+        /// Points to scroll for one page, or one notch of a wheel.
+        const PER_PAGE: f32 = 90.0;
+        // Pages would go on turning after the fingers have left the trackpad.
+        let cooling = self.wheel.turned.is_some_and(|at| at.elapsed() < COOLDOWN);
+        if e.momentum || cooling {
+            return;
+        }
+        let main = |x: f32, y: f32| if x.abs() > y.abs() { x } else { y };
+        let delta = match e.ticks {
+            Some(ticks) => main(e.ticks_x.unwrap_or(0.0), ticks),
+            None => main(e.dx, e.dy) / PER_PAGE,
+        };
+        if self.wheel.sum * delta < 0.0 {
+            self.wheel.sum = 0.0;
+        }
+        self.wheel.sum += delta;
+        if self.wheel.sum.abs() >= 0.999 {
+            let by = if self.wheel.sum > 0.0 { -1 } else { 1 };
+            self.wheel.sum = 0.0;
+            if self.turn_page(by, tx) {
+                self.wheel.turned = Some(Instant::now());
+            }
+        }
     }
 
     pub fn colors(&self) -> Option<PageColors> {
@@ -1205,25 +1747,175 @@ impl Viewer {
         tx.announce(format!("Caret browsing {state}"), LiveRegion::Polite);
     }
 
-    pub fn toggle_layer(&mut self, id: (u32, i32)) {
+    pub fn toggle_layer(&mut self, layer: LayerId) {
+        self.set_layers(&SetLayers {
+            changes: vec![(LayerChange::Toggle, layer)],
+            keep_radio_groups: true,
+        });
+    }
+
+    /// As `setOCGState` of pdf.js's `src/display/optional_content_config.js`.
+    fn set_layers(&mut self, to: &SetLayers) {
         let Some(open) = &mut self.doc else { return };
-        if !open.shown_layers.remove(&id) {
-            open.shown_layers.insert(id);
-        }
-        match open.doc.with_layers(&open.shown_layers) {
-            Some(doc) => {
-                self.ticket += 1;
-                // Keep the old images up until the new ones replace them.
-                for image in open.drawn.values_mut().chain(open.thumbs.values_mut()) {
-                    image.shot.scale = 0.0;
+        let mut layers = open.shown_layers.clone();
+        for (change, layer) in &to.changes {
+            let show = match change {
+                LayerChange::Show => true,
+                LayerChange::Hide => false,
+                LayerChange::Toggle => !layers.contains(layer),
+            };
+            if show && to.keep_radio_groups {
+                for group in open.radio_groups.iter().filter(|g| g.contains(layer)) {
+                    layers.retain(|l| !group.contains(l));
                 }
-                open.details.clear();
-                open.pages.clear();
-                self.pool.set_document(self.ticket, Some(doc));
-                self.find.clear_results();
-                self.request_work();
             }
-            None => self.notice = Some("Can’t change the layers of this document.".into()),
+            if show {
+                layers.insert(*layer);
+            } else {
+                layers.remove(layer);
+            }
+        }
+        open.switched_layers
+            .extend(layers.symmetric_difference(&open.shown_layers));
+        self.show_layers(layers);
+    }
+
+    pub fn can_reset_layers(&self) -> bool {
+        self.doc
+            .as_ref()
+            .is_some_and(|d| d.shown_layers != d.first_layers)
+    }
+
+    /// Goes back to the layers the document showed at first.
+    pub fn reset_layers(&mut self) {
+        let Some(open) = &mut self.doc else { return };
+        open.switched_layers.clear();
+        let layers = open.first_layers.clone();
+        self.show_layers(layers);
+    }
+
+    fn show_layers(&mut self, layers: HashSet<LayerId>) {
+        let Some(open) = self.doc.as_mut().filter(|d| d.shown_layers != layers) else {
+            return;
+        };
+        open.shown_layers = layers.clone();
+        self.pool.show_layers(self.ticket, open.doc.clone(), layers);
+    }
+
+    /// The document is ready to be drawn with other layers.
+    fn layered(&mut self, visible: &HashSet<LayerId>, shown: Option<Document>) {
+        let ticket = self.next_ticket();
+        // The user may have switched another one since.
+        let Some(open) = self.doc.as_mut().filter(|d| d.shown_layers == *visible) else {
+            return;
+        };
+        let Some(shown) = shown else {
+            self.notice = Some("Can’t change the layers of this document.".into());
+            return;
+        };
+        self.ticket = ticket;
+        self.pool
+            .set_document(ticket, open.doc.clone(), shown.clone());
+        open.shown = shown;
+        // Keep the old images and contents until the new ones replace them.
+        for image in open.drawn.values_mut().chain(open.thumbs.values_mut()) {
+            image.shot.scale = 0.0;
+        }
+        for page in open.pages.values_mut() {
+            page.stale = true;
+        }
+        open.details.clear();
+        open.words.clear();
+        open.match_waits = false;
+        if let Some(copying) = &mut open.copying {
+            copying.fill(None);
+        }
+        let current = open.current;
+        self.find.refresh(current);
+        self.request_work();
+    }
+
+    // The outline
+
+    /// Whether the children of an outline item show.
+    pub fn is_expanded(open: &Open, path: &[usize], item: &OutlineItem) -> bool {
+        item.open != open.toggled.contains(path)
+    }
+
+    /// Expands or collapses an outline item, or everything under it as well.
+    pub fn toggle_outline(&mut self, path: &[usize], all: bool) {
+        let Some(open) = &mut self.doc else { return };
+        let Some(item) = item_at(&open.outline, path) else {
+            return;
+        };
+        let to = !Self::is_expanded(open, path, item);
+        let mut flips = HashSet::new();
+        if all {
+            expand(item, &mut path.to_vec(), to, &mut flips);
+            open.toggled.retain(|p| !p.starts_with(path));
+        } else if item.open != to {
+            flips.insert(path.to_vec());
+        }
+        open.toggled.remove(path);
+        open.toggled.extend(flips);
+    }
+
+    /// Expands or collapses the whole outline.
+    pub fn expand_outline(&mut self, to: bool) {
+        let Some(open) = &mut self.doc else { return };
+        let mut flips = HashSet::new();
+        for (i, item) in open.outline.iter().enumerate() {
+            expand(item, &mut vec![i], to, &mut flips);
+        }
+        open.toggled = flips;
+    }
+
+    /// Finds the outline item that the page in view belongs to: the first of those that lead to
+    /// the nearest page not after it.
+    pub fn find_in_outline(&mut self, tx: &mut Tx) {
+        let Some(open) = &mut self.doc else { return };
+        let mut best: Option<(usize, Vec<usize>)> = None;
+        let mut level: Vec<(Vec<usize>, &OutlineItem)> = open
+            .outline
+            .iter()
+            .enumerate()
+            .map(|(i, item)| (vec![i], item))
+            .collect();
+        while !level.is_empty() {
+            for (path, item) in &level {
+                if let Some(Action::GoTo(to)) = &item.action
+                    && to.page <= open.current
+                    && best.as_ref().is_none_or(|(page, _)| to.page > *page)
+                {
+                    best = Some((to.page, path.clone()));
+                }
+            }
+            level = level
+                .iter()
+                .flat_map(|(path, item)| {
+                    let children = item.children.iter().enumerate();
+                    children.map(|(i, child)| ([&path[..], &[i]].concat(), child))
+                })
+                .collect();
+        }
+        let Some((_, path)) = best else { return };
+        for depth in 1..path.len() {
+            let above = &path[..depth];
+            let shut = item_at(&open.outline, above)
+                .is_some_and(|item| !Self::is_expanded(open, above, item));
+            // Its state is the other way round from now on.
+            if shut && !open.toggled.remove(above) {
+                open.toggled.insert(above.to_vec());
+            }
+        }
+        let row = sidebar::outline_rows(open)
+            .iter()
+            .position(|r| r.path == path);
+        open.outline_at = Some(path);
+        let [top, height] = self.outline_scroll;
+        let y = row.unwrap_or(0) as f32 * sidebar::ROW;
+        if y < top || y + sidebar::ROW > top + height {
+            tx.scroll_to_instant(OUTLINE, 0.0, (y - height / 3.0).max(0.0));
         }
     }
 
@@ -1240,22 +1932,26 @@ impl Viewer {
     /// Copies the whole document once the text of every page has been read.
     pub fn copy_all(&mut self) {
         if let Some(open) = &mut self.doc {
-            open.copying = true;
+            let text = |page: usize| {
+                let page = open.pages.get(&page).filter(|p| !p.stale)?;
+                Some(page.contents.text.text().to_owned())
+            };
+            open.copying = Some((0..open.doc.page_count()).map(text).collect());
         }
         self.request_work();
+        // Every page may have been there already.
+        if let Some(wake) = &self.waker {
+            wake();
+        }
     }
 
     fn finish_copy(&mut self, tx: &mut Tx) {
         let Some(open) = &mut self.doc else { return };
-        let count = open.doc.page_count();
-        if !open.copying || open.pages.len() < count {
-            return;
+        let all = |texts: &mut Vec<Option<String>>| texts.iter().all(Option::is_some);
+        if let Some(texts) = open.copying.take_if(all) {
+            let texts: Vec<String> = texts.into_iter().flatten().collect();
+            tx.copy(texts.join("\n"));
         }
-        open.copying = false;
-        let texts: Vec<&str> = (0..count)
-            .filter_map(|p| Some(open.pages.get(&p)?.contents.text.text()))
-            .collect();
-        tx.copy(texts.join("\n"));
     }
 
     // Searching
@@ -1271,7 +1967,7 @@ impl Viewer {
             self.find.query = TextEdit::new(text);
             self.query_changed();
         }
-        self.find.open = true;
+        (self.find.open, self.find.active) = (true, true);
         let end = self.find.query.text.len();
         self.find.query.set_selection(0, end);
         tx.focus(FIND_INPUT, false);
@@ -1279,13 +1975,14 @@ impl Viewer {
     }
 
     pub fn close_find(&mut self, tx: &mut Tx) {
-        self.find.open = false;
+        (self.find.open, self.find.active) = (false, false);
         tx.blur();
         self.request_work();
     }
 
     pub fn query_changed(&mut self) {
         let page = self.current();
+        self.find.active = true;
         self.find.restart(page);
         self.request_work();
     }
@@ -1293,6 +1990,15 @@ impl Viewer {
     pub fn find_next(&mut self, back: bool, tx: &mut Tx) {
         if self.find.query.text.is_empty() {
             return self.open_find(tx);
+        }
+        self.find.active = true;
+        // From a match that has been scrolled away from, carry on from the page in view instead.
+        if let (Some((page, _)), Some(open)) = (self.find.current_match(), &self.doc)
+            && page != open.current
+            && !(open.match_waits || self.find.is_arriving())
+            && !open.layout.within(self.view_area()).contains(&page)
+        {
+            self.find.let_go();
         }
         self.find.step(back, self.current());
         self.request_work();
@@ -1302,8 +2008,8 @@ impl Viewer {
     /// Does a little searching. `None` when there is nothing to do for now.
     fn advance_find(&mut self) -> Option<Found> {
         let open = self.doc.as_ref()?;
-        let text = |page: usize| Some(&open.pages.get(&page)?.contents.search);
-        self.find.advance(open.doc.page_count(), text)
+        self.find
+            .advance(open.doc.page_count(), |page| open.words.get(&page))
     }
 
     fn show_match(&mut self, tx: &mut Tx) {
@@ -1311,6 +2017,24 @@ impl Viewer {
             return;
         };
         self.show_spread_of(page);
+        let Some(open) = &mut self.doc else { return };
+        // Where exactly it is shows once the whole page has been read.
+        open.match_waits = open.pages.get(&page).is_none_or(|p| p.stale);
+        if open.match_waits {
+            let area = [
+                self.offset[0],
+                self.offset[1],
+                self.viewport[0],
+                self.viewport[1],
+            ];
+            // Go to the page meanwhile.
+            if let Some(Some(rect)) = open.layout.pages.get(page).copied()
+                && overlap(rect, area) <= 0.0
+            {
+                self.scroll_to([self.offset[0], rect[1] - crate::layout::GAP], tx);
+            }
+            return self.request_work();
+        }
         let Some(open) = &self.doc else { return };
         let (Some(content), Some(Some([px, py, ..]))) =
             (open.pages.get(&page), open.layout.pages.get(page))
@@ -1357,14 +2081,43 @@ impl Drop for Viewer {
     }
 }
 
-fn save(tx: &mut Tx, name: String, bytes: impl FnOnce() -> Vec<u8> + 'static) {
+fn item_at<'a>(items: &'a [OutlineItem], path: &[usize]) -> Option<&'a OutlineItem> {
+    let (last, above) = path.split_last()?;
+    let items = above
+        .iter()
+        .try_fold(items, |items, i| Some(&items.get(*i)?.children[..]))?;
+    items.get(*last)
+}
+
+/// Notes which items have to be flipped for an item and all under it to be expanded, or not.
+fn expand(item: &OutlineItem, path: &mut Vec<usize>, to: bool, flips: &mut HashSet<Vec<usize>>) {
+    if item.children.is_empty() {
+        return;
+    }
+    if item.open != to {
+        flips.insert(path.clone());
+    }
+    for (i, child) in item.children.iter().enumerate() {
+        path.push(i);
+        expand(child, path, to, flips);
+        path.pop();
+    }
+}
+
+/// Shows the system's own print dialog, so nothing is printed without the user agreeing to it.
+fn print(file: Vec<u8>, name: String) -> Result<(), String> {
+    let job = rune::print::PrintJob::pdf(file).job_name(name);
+    job.print().map(|_| ()).map_err(|e| e.to_string())
+}
+
+fn save(tx: &mut Tx, name: String, bytes: Arc<Vec<u8>>) {
     let options = FileDialogOptions {
         file_name: Some(name),
         ..FileDialogOptions::new()
     };
     tx.save_file(options, move |s: &mut Viewer, chosen, _| match chosen {
         Ok(Some(path)) => {
-            if let Err(e) = std::fs::write(&path, bytes()) {
+            if let Err(e) = std::fs::write(&path, bytes.as_slice()) {
                 s.notice = Some(format!("Can’t save {}: {e}", path.display()));
             }
         }

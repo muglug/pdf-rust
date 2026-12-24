@@ -1,18 +1,33 @@
 //! Embedded files.
 
-use hayro::hayro_syntax::object::{Dict, Stream, String as PdfString};
+use std::sync::Arc;
+
+use hayro::hayro_syntax::object::{Dict, Name, Rect as PdfRect, Stream, String as PdfString};
 
 use crate::dest::file_name;
 use crate::document::Document;
-use crate::{encryption, strings, tree};
+use crate::geom::Rect;
+use crate::structure::Id;
+use crate::{encryption, links, strings, tree};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attachment {
+    /// What the document knows it by.
+    pub key: String,
     /// The file name with any directories removed, safe to offer in a save dialog.
     pub name: String,
     pub description: String,
     /// `None` when it can't be decrypted, or not without a password.
-    pub data: Option<Vec<u8>>,
+    pub data: Option<Arc<Vec<u8>>>,
+}
+
+/// A file attached to a spot on a page.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageAttachment {
+    pub id: Option<Id>,
+    /// In view space.
+    pub rect: Rect,
+    pub file: Attachment,
 }
 
 pub(crate) fn read(doc: &Document) -> Vec<Attachment> {
@@ -24,36 +39,66 @@ pub(crate) fn read(doc: &Document) -> Vec<Attachment> {
     else {
         return out;
     };
-    // The parser decrypts attachments as it does other streams, unless they name a filter.
     let own_filter = encryption::attachments_have_own_filter(doc);
     tree::walk_names(&root, |key, value| {
-        let Some(spec) = value.cast::<Dict<'_>>() else {
-            return;
-        };
-        let stream = spec.get::<Dict<'_>>("EF").and_then(|ef| {
-            ["UF", "F", "Unix", "Mac", "DOS"]
-                .iter()
-                .find_map(|k| ef.get::<Stream<'_>>(k))
-        });
-        let Some(stream) = stream else {
-            return;
-        };
-        let readable =
-            !doc.attachments_locked() && (!own_filter || encryption::names_filter(stream.dict()));
-        let data = readable
-            .then(|| stream.decoded().ok().map(|d| d.into_owned()))
-            .flatten();
-        let name = file_name(&spec).unwrap_or_else(|| strings::decode(key.as_bytes()));
-        out.push(Attachment {
-            name: base_name(&name),
-            description: spec
-                .get::<PdfString<'_>>("Desc")
-                .map(|d| strings::decode(d.as_bytes()))
-                .unwrap_or_default(),
-            data,
-        });
+        if let Some(spec) = value.cast::<Dict<'_>>() {
+            let key = strings::decode(key.as_bytes());
+            out.extend(from_spec(doc, &spec, key, own_filter));
+        }
     });
     out
+}
+
+pub(crate) fn read_page(doc: &Document, page: usize) -> Vec<PageAttachment> {
+    let annotations = links::annotations(doc, page).into_iter().filter(|a| {
+        a.get::<Name<'_>>("Subtype")
+            .is_some_and(|s| s.as_ref() == b"FileAttachment")
+    });
+    let mut own_filter = None;
+    annotations
+        .filter_map(|annot| {
+            let own_filter =
+                *own_filter.get_or_insert_with(|| encryption::attachments_have_own_filter(doc));
+            let spec = annot.get::<Dict<'_>>("FS")?;
+            let mut file = from_spec(doc, &spec, String::new(), own_filter)?;
+            file.key.clone_from(&file.name);
+            if file.description.is_empty() {
+                file.description = annot
+                    .get::<PdfString<'_>>("Contents")
+                    .map(|c| strings::decode(c.as_bytes()))
+                    .unwrap_or_default();
+            }
+            Some(PageAttachment {
+                id: links::id_of(&annot),
+                rect: links::view_rect(doc, page, annot.get::<PdfRect>("Rect")?)?,
+                file,
+            })
+        })
+        .collect()
+}
+
+/// `own_filter` says that attachments are encrypted in a way of their own.
+fn from_spec(doc: &Document, spec: &Dict<'_>, key: String, own_filter: bool) -> Option<Attachment> {
+    let files = spec.get::<Dict<'_>>("EF")?;
+    let stream = ["UF", "F", "Unix", "Mac", "DOS"]
+        .iter()
+        .find_map(|k| files.get::<Stream<'_>>(k))?;
+    // The parser decrypts attachments as it does other streams, unless they name a filter.
+    let readable =
+        !doc.attachments_locked() && (!own_filter || encryption::names_filter(stream.dict()));
+    let data = readable
+        .then(|| stream.decoded().ok().map(|d| Arc::new(d.into_owned())))
+        .flatten();
+    let name = file_name(spec).unwrap_or_else(|| key.clone());
+    Some(Attachment {
+        key,
+        name: base_name(&name),
+        description: spec
+            .get::<PdfString<'_>>("Desc")
+            .map(|d| strings::decode(d.as_bytes()))
+            .unwrap_or_default(),
+        data,
+    })
 }
 
 fn base_name(path: &str) -> String {
