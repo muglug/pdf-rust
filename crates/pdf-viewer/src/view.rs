@@ -756,18 +756,22 @@ fn page_view(s: &Viewer, open: &Open, page: usize, [x, y, w, h]: [f32; 4], k: &K
         );
     }
     let px = s.scale * CSS_UNITS;
-    if let Some(detail) = open.details.get(&page)
-        && detail.shot.rotation == s.rotation
-        && let Some(r) = detail.shot.region
-    {
+    for tile in open.tiles.get(&page).into_iter().flatten() {
+        let Some(r) = tile
+            .shot
+            .region
+            .filter(|_| tile.shot.rotation == s.rotation)
+        else {
+            continue;
+        };
         // Pixels of the tile per point on screen, which differs from the display's while zooming.
-        let d = detail.shot.scale / px;
+        let d = tile.shot.scale / px;
         out = out.child(
-            el().key("detail")
+            el().key(format!("tile-{}-{}-{}", tile.shot.scale, r.x, r.y))
                 .a11y_hidden()
                 .absolute(r.x as f32 / d, r.y as f32 / d)
                 .size(f32::from(r.width) / d, f32::from(r.height) / d)
-                .pixels(&detail.pixels),
+                .pixels(&tile.pixels),
         );
     }
     let Some(content) = open.pages.get(&page) else {

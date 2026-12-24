@@ -45,8 +45,16 @@ const TOP: DestKind = DestKind::Point {
     zoom: None,
 };
 
-/// A page drawn with more pixels than this is drawn smaller, with the part in view on top.
-const MAX_PAGE_PIXELS: f32 = 16_000_000.0;
+/// A page of more pixels than this is drawn smaller, with sharp tiles on top where it's in view.
+/// A new image must reach the graphics card within a frame, for which browsers in particular need
+/// it to be small.
+const MAX_PAGE_PIXELS: f32 = 6_000_000.0;
+/// How many pixels such a page is drawn with.
+const BLURRED_PIXELS: f32 = 4_000_000.0;
+/// The size of a tile in pixels. Smaller ones take longer to draw in all.
+const TILE: (u32, u32) = (2048, 1024);
+/// The same for a page that is [slow](SLOW) to draw, each part of which may take as long.
+const SLOW_TILE: (u32, u32) = (4096, 2048);
 /// Every graphics card can hold textures this wide.
 const MAX_SIDE: f32 = 8192.0;
 /// Drawn pages kept beyond the ones in view.
@@ -235,7 +243,8 @@ pub struct Open {
     /// What to search, for every page read so far.
     pub words: HashMap<usize, SearchText>,
     pub drawn: HashMap<usize, Drawn>,
-    pub details: HashMap<usize, Drawn>,
+    /// Sharp parts of the pages in view. Those for another zoom come first.
+    pub tiles: HashMap<usize, Vec<Drawn>>,
     pub thumbs: HashMap<usize, Drawn>,
     /// Pages in the tree, which includes those holding a selection that scrolled away.
     pub mounted: Vec<usize>,
@@ -593,7 +602,7 @@ impl Viewer {
             pages: HashMap::new(),
             words: HashMap::new(),
             drawn: HashMap::new(),
-            details: HashMap::new(),
+            tiles: HashMap::new(),
             thumbs: HashMap::new(),
             mounted: Vec::new(),
             selection: None,
@@ -1114,7 +1123,7 @@ impl Viewer {
         }
     }
 
-    fn view_area(&self) -> [f32; 4] {
+    pub fn view_area(&self) -> [f32; 4] {
         [
             self.offset[0],
             self.offset[1],
@@ -1132,13 +1141,7 @@ impl Viewer {
             return false;
         };
         // Mount half a window more on each side, so that scrolling never shows a gap.
-        let (mx, my) = (area[2] / 2.0, area[3] / 2.0);
-        let near = [
-            area[0] - mx,
-            area[1] - my,
-            area[2] + 2.0 * mx,
-            area[3] + 2.0 * my,
-        ];
+        let near = grown(area, 0.5);
         let mut mounted = open.layout.within(near);
         if let Some((first, last)) = open.selection {
             mounted.extend((first..=last).filter(|p| open.layout.pages[*p].is_some()));
@@ -1286,13 +1289,15 @@ impl Viewer {
 
     // Work for the background threads
 
-    /// The image a page needs at the current zoom: all of it, at a size that is safe to hold.
+    /// The image of a whole page for the current zoom, at a size that is safe to hold.
     fn page_shot(&self, page: usize) -> Shot {
         let (w, h) = self.page_size(page);
-        let full = self.scale * self.device_scale;
-        let scale = full
-            .min((MAX_PAGE_PIXELS / (w * h)).sqrt())
-            .min(MAX_SIDE / w.max(h));
+        let mut scale = self.scale * self.device_scale;
+        if scale * scale * w * h > MAX_PAGE_PIXELS || scale * w.max(h) > MAX_SIDE {
+            scale = scale
+                .min((BLURRED_PIXELS / (w * h)).sqrt())
+                .min(MAX_SIDE / w.max(h));
+        }
         Shot {
             page,
             scale: scale * CSS_UNITS,
@@ -1302,54 +1307,50 @@ impl Viewer {
         }
     }
 
-    /// The part of a page in view at full sharpness, when [`Self::page_shot`] had to be smaller.
-    fn detail_shot(&self, page: usize) -> Option<Shot> {
-        let full = self.scale * self.device_scale;
-        if self.page_shot(page).scale >= full * CSS_UNITS * 0.99 {
-            return None;
-        }
-        let [px, py, w, h] = (*self.doc.as_ref()?.layout.pages.get(page)?)?;
-        let [ax, ay, aw, ah] = self.view_area();
-        let span = |from: f32, size: f32, start: f32, limit: f32| {
-            let a = (from - start).max(0.0);
-            let b = (from + size - start).min(limit);
-            (b > a).then_some((a, b))
+    /// The sharp tiles of a page within an area, when [`Self::page_shot`] had to be smaller.
+    pub fn tile_shots(&self, page: usize, [ax, ay, aw, ah]: [f32; 4]) -> Vec<Shot> {
+        let whole = self.page_shot(page);
+        let scale = self.scale * self.device_scale * CSS_UNITS;
+        let open = self.doc.as_ref();
+        let rect = open.and_then(|d| *d.layout.pages.get(page)?);
+        let Some([px, py, w, h]) = rect.filter(|_| whole.scale < scale * 0.99) else {
+            return Vec::new();
         };
-        let ((x0, x1), (y0, y1)) = (span(ax, aw, px, w)?, span(ay, ah, py, h)?);
-        if let Some(have) = self.doc.as_ref()?.details.get(&page)
-            && have.shot.scale == full * CSS_UNITS
-            && have.shot.rotation == self.rotation
-            && have.shot.colors == self.colors()
-            && let Some(r) = have.shot.region
-        {
-            // Good until the view leaves it.
-            let d = self.device_scale;
-            let (rx, ry) = (r.x as f32 / d, r.y as f32 / d);
-            let (rw, rh) = (f32::from(r.width) / d, f32::from(r.height) / d);
-            if rx <= x0 + 1.0 && ry <= y0 + 1.0 && rx + rw >= x1 - 1.0 && ry + rh >= y1 - 1.0 {
-                return Some(have.shot);
+        let drawn = open.and_then(|d| d.drawn.get(&page));
+        let (tw, th) = match drawn {
+            Some(d) if d.took > SLOW => SLOW_TILE,
+            _ => TILE,
+        };
+        // Start and length of the tiles, in pixels of the page. The first is shorter by `less`.
+        let d = self.device_scale;
+        let spans = |from: f32, size: f32, start: f32, limit: f32, tile: u32, less: u32| {
+            let a = ((from - start) * d).max(0.0) as u32 + less;
+            let b = ((from + size - start).min(limit) * d).max(0.0).ceil() as u32 + less;
+            let end = (limit * d).ceil() as u32 + less;
+            (a / tile..b.div_ceil(tile)).map(move |i| {
+                let (from, to) = ((i * tile).max(less), ((i + 1) * tile).min(end));
+                (from - less, (to - from) as u16)
+            })
+        };
+        let mut shots = Vec::new();
+        for (x, width) in spans(ax, aw, px, w, tw, 0) {
+            // As images are uploaded once they come into view, not all of a row should at once.
+            let less = x / tw % 3 * (th / 3);
+            for (y, height) in spans(ay, ah, py, h, th, less) {
+                let region = Some(Region {
+                    x,
+                    y,
+                    width,
+                    height,
+                });
+                shots.push(Shot {
+                    scale,
+                    region,
+                    ..whole
+                });
             }
         }
-        // A quarter more on each side, so that small movements keep it.
-        let grow = |a: f32, b: f32, limit: f32| {
-            let margin = (b - a) / 4.0;
-            let a = ((a - margin).max(0.0) * self.device_scale).floor();
-            let b = ((b + margin).min(limit) * self.device_scale).ceil();
-            (a as u32, (b - a).min(MAX_SIDE) as u16)
-        };
-        let ((x, width), (y, height)) = (grow(x0, x1, w), grow(y0, y1, h));
-        Some(Shot {
-            page,
-            scale: full * CSS_UNITS,
-            rotation: self.rotation,
-            region: Some(Region {
-                x,
-                y,
-                width,
-                height,
-            }),
-            colors: self.colors(),
-        })
+        shots
     }
 
     pub fn thumb_shot(&self, page: usize) -> Shot {
@@ -1394,14 +1395,18 @@ impl Viewer {
                 jobs.push(Job::Contents(page));
             }
         }
-        for &page in &in_view {
-            if let Some(shot) = self.detail_shot(page)
-                && !has(&open.details, shot)
-                && !wait(page)
-            {
-                jobs.push(Job::Page(shot));
+        let tiles = |jobs: &mut Vec<Job>, pages: &[usize], area: [f32; 4]| {
+            for &page in pages.iter().filter(|p| !wait(**p)) {
+                let have = open.tiles.get(&page).map_or(&[][..], Vec::as_slice);
+                for shot in self.tile_shots(page, area) {
+                    let job = Job::Page(shot);
+                    if !have.iter().any(|t| t.shot == shot) && !jobs.contains(&job) {
+                        jobs.push(job);
+                    }
+                }
             }
-        }
+        };
+        tiles(&mut jobs, &in_view, area);
         let thumbs = self.thumbs_in_view.clone().filter(|_| self.rail);
         for page in thumbs {
             let shot = self.thumb_shot(page);
@@ -1427,6 +1432,9 @@ impl Viewer {
                 jobs.push(Job::Contents(page));
             }
         }
+        // And the parts about to scroll into view.
+        let near = grown(area, 0.5);
+        tiles(&mut jobs, &open.layout.within(near), near);
         let searching = self.find.is_active();
         if searching || open.copying.is_some() {
             let needed = |page: usize| {
@@ -1635,31 +1643,71 @@ impl Viewer {
         }
         let pixels = match bitmap {
             Some(b) => Pixels::from_rgba(b.width, b.height, b.rgba),
-            // Show a blank page rather than trying again for ever.
-            None => Pixels::from_rgba(1, 1, vec![255; 4]),
-        };
-        let map = |open: &mut Open, shot: Shot, thumbnail: bool| {
-            let map = match (thumbnail, shot.region) {
-                (true, _) => &mut open.thumbs,
-                (false, None) => &mut open.drawn,
-                (false, Some(_)) => &mut open.details,
-            };
-            map.insert(shot.page, Drawn { shot, pixels, took });
+            // Show a blank page rather than trying again for ever, or what is under a tile.
+            None => {
+                let tile = matches!(job, Job::Page(shot) if shot.region.is_some());
+                Pixels::from_rgba(1, 1, vec![if tile { 0 } else { 255 }; 4])
+            }
         };
         match job {
-            Job::Page(shot) => map(open, shot, false),
-            Job::Thumbnail(shot) => map(open, shot, true),
+            Job::Page(shot) if shot.region.is_some() => {
+                self.tile_drawn(Drawn { shot, pixels, took });
+            }
+            Job::Page(shot) => {
+                open.drawn.insert(shot.page, Drawn { shot, pixels, took });
+            }
+            Job::Thumbnail(shot) => {
+                open.thumbs.insert(shot.page, Drawn { shot, pixels, took });
+            }
             Job::Contents(_) | Job::Text(_) => {}
         }
+        // Tiles are of no use on an image that is sharp itself.
+        let near = grown(area, 1.0);
+        let sharp = |page: &usize| self.tile_shots(*page, near).is_empty();
+        let sharp = match job {
+            Job::Page(shot) if shot.region.is_none() => Some(shot.page).filter(sharp),
+            _ => None,
+        };
+        let Some(open) = &mut self.doc else { return };
         // Forget images far from here; they are quick to draw again.
         let (current, in_view) = (open.current, open.layout.within(area));
-        open.details.retain(|page, _| in_view.contains(page));
+        let near = open.layout.within(near);
+        open.tiles
+            .retain(|page, _| near.contains(page) && Some(*page) != sharp);
         while open.drawn.len() > in_view.len() + KEPT_PAGES {
             let far = open.drawn.keys().copied().filter(|p| !in_view.contains(p));
             let Some(far) = far.max_by_key(|p| p.abs_diff(current)) else {
                 break;
             };
             open.drawn.remove(&far);
+        }
+    }
+
+    /// Adds a tile, and lets go of those it makes superfluous.
+    fn tile_drawn(&mut self, tile: Drawn) {
+        let page = tile.shot.page;
+        let area = self.view_area();
+        // More than is asked for, so that going back and forth doesn't draw them again.
+        let keep = self.tile_shots(page, grown(area, 1.0));
+        // The zoom may have changed since it was asked for.
+        if !keep.contains(&tile.shot) {
+            return;
+        }
+        let needed = self.tile_shots(page, area);
+        let Some(open) = &mut self.doc else { return };
+        let tiles = open.tiles.entry(page).or_default();
+        let same = |a: &Shot, b: &Shot| Shot { region: None, ..*a } == Shot { region: None, ..*b };
+        if !tiles.iter().any(|t| same(&t.shot, &tile.shot)) {
+            // Of the zooms passed on the way here, keep the one that shows the most.
+            let count = |t: &Drawn| tiles.iter().filter(|o| same(&o.shot, &t.shot)).count();
+            if let Some(most) = tiles.iter().max_by_key(|t| count(t)).map(|t| t.shot) {
+                tiles.retain(|t| same(&t.shot, &most));
+            }
+        }
+        tiles.retain(|t| !same(&t.shot, &tile.shot) || keep.contains(&t.shot));
+        tiles.push(tile);
+        if needed.iter().all(|n| tiles.iter().any(|t| t.shot == *n)) {
+            tiles.retain(|t| keep.contains(&t.shot));
         }
     }
 
@@ -2118,7 +2166,7 @@ impl Viewer {
         for page in open.pages.values_mut() {
             page.stale = true;
         }
-        open.details.clear();
+        open.tiles.clear();
         open.words.clear();
         open.match_waits = false;
         if let Some(copying) = &mut open.copying {
@@ -2325,4 +2373,10 @@ fn save(tx: &mut Tx, name: String, bytes: Arc<Vec<u8>>) {
         Ok(None) => {}
         Err(e) => s.notice = Some(format!("Can’t show the file dialog: {e}")),
     });
+}
+
+/// An area with this many times its size more on every side.
+fn grown([x, y, w, h]: [f32; 4], by: f32) -> [f32; 4] {
+    let (mx, my) = (w * by, h * by);
+    [x - mx, y - my, w + 2.0 * mx, h + 2.0 * my]
 }

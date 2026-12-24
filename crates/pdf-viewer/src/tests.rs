@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use pdf_core::{Action, LayerChange, Rotation, SetLayers};
+use pdf_core::{Action, LayerChange, Rotation, SetLayers, Shot};
 use rune::a11y::Role;
 use rune::{
     Color, Env, GesturePhase, Key, KeyEvent, Mods, PhysicalInput, Runtime, ScrollBars,
@@ -456,15 +456,49 @@ fn far_in_only_the_part_in_view_is_drawn_sharply() {
         w.command('=');
     }
     assert!(w.rt.state.scale > 8.0);
-    w.until("the sharp part", |s| {
-        s.doc.as_ref().unwrap().details.contains_key(&0)
+    let sharp = |s: &Viewer| {
+        let area = s.view_area();
+        let open = s.doc.as_ref().unwrap();
+        let tiles = open.tiles.get(&0).map_or(&[][..], Vec::as_slice);
+        let needed = s.tile_shots(0, area);
+        !needed.is_empty() && needed.iter().all(|n| tiles.iter().any(|t| t.shot == *n))
+    };
+    w.until("the sharp part", sharp);
+    let tiles = |w: &Window| -> Vec<Shot> {
+        let open = w.rt.state.doc.as_ref().unwrap();
+        open.tiles[&0].iter().map(|t| t.shot).collect()
+    };
+    let before = tiles(&w);
+    let scale = w.rt.state.scale;
+    for shot in &before {
+        let r = shot.region.unwrap();
+        assert!(u32::from(r.width) <= 4096 && u32::from(r.height) <= 2048);
+        assert_eq!(
+            shot.scale, before[0].scale,
+            "at {scale}, none are left of other zooms"
+        );
+    }
+    // Those of the whole page cover it exactly.
+    let [_, _, width, height] = w.rt.state.doc.as_ref().unwrap().layout.pages[0].unwrap();
+    let all = w.rt.state.tile_shots(0, [-1e4, -1e4, 1e5, 1e5]);
+    let size = |s: &Shot| {
+        let r = s.region.unwrap();
+        u64::from(r.width) * u64::from(r.height)
+    };
+    let page = width.ceil() as u64 * height.ceil() as u64;
+    assert_eq!(all.iter().map(size).sum::<u64>(), page);
+    // Scrolling a little keeps those there are.
+    w.rt.wheel_event(WheelEvent::new(0.0, 40.0).at(500.0, 400.0));
+    w.frames(2);
+    w.until("the sharp part", sharp);
+    let after = tiles(&w);
+    assert!(before.iter().filter(|s| after.contains(s)).count() * 2 > before.len());
+    // Where the whole page is sharp, none are left on top of it.
+    w.command('0');
+    assert!(w.rt.state.tile_shots(0, w.rt.state.view_area()).is_empty());
+    w.until("the tiles to go", |s| {
+        s.doc.as_ref().unwrap().tiles.is_empty()
     });
-    let open = w.rt.state.doc.as_ref().unwrap();
-    let region = open.details[&0].shot.region.unwrap();
-    assert!(
-        u32::from(region.width) < 3000 && u32::from(region.height) < 3000,
-        "{region:?}"
-    );
 }
 
 #[test]
