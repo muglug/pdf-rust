@@ -1492,7 +1492,7 @@ fn the_systems_coasting_does_not_hold_a_bounce() {
     assert_eq!(w.rt.state.glide.shift.get(), [0.0, 0.0]);
 }
 
-/// Where the thumb of a scroll bar is. The one in `area` and of `kind`.
+/// Where the thumb of a scroll bar is, if it's there to see. The one in `area` and of `kind`.
 fn thumb(w: &Window, area: &str, kind: &str) -> Option<[f32; 4]> {
     let elements = w.rt.elements();
     let found = elements.iter().find(|e| {
@@ -1500,38 +1500,54 @@ fn thumb(w: &Window, area: &str, kind: &str) -> Option<[f32; 4]> {
             && e.path.contains(area)
             && e.path.split('/').any(|part| part == kind)
     });
-    found.map(|e| e.rect).filter(|r| r[2] > 0.0 && r[3] > 0.0)
+    found
+        .filter(|e| e.opacity > 0.05)
+        .map(|e| e.rect)
+        .filter(|r| r[2] > 0.0 && r[3] > 0.0)
 }
 
-fn with_bars(name: &str) -> Window {
+fn with_bars(name: &str, mode: ScrollBars) -> Window {
     let mut w = gliding(name);
-    w.rt.set_system_scroll_bars(ScrollBars::Always);
+    w.rt.set_system_scroll_bars(mode);
     w.frames(30);
     w
 }
 
+/// The rect of the pages' area, and of the strip of its scroll bar.
+fn area_and_strip(w: &Window) -> ([f32; 4], [f32; 4]) {
+    let elements = w.rt.elements();
+    let rect = |key: &str| {
+        let found = elements.iter().find(|e| e.key.as_deref() == Some(key));
+        found.unwrap().rect
+    };
+    (rect(PAGES), rect("strip"))
+}
+
+fn middle([x, y, w, h]: [f32; 4]) -> (f32, f32) {
+    (x + w / 2.0, y + h / 2.0)
+}
+
 #[test]
 fn a_scroll_bar_beside_the_pages_scrolls_them() {
-    let mut w = with_bars("tracemonkey.pdf");
-    let [_, y, wide, tall] = thumb(&w, PAGES, "scroll-bar").unwrap();
-    assert!(wide < tall, "{wide} {tall}");
-    // It takes no room from the pages.
-    let s = &w.rt.state;
-    let left = thumb(&w, PAGES, "scroll-bar").unwrap()[0];
-    assert_eq!(s.bar_room.get(), 14.0);
-    assert!(left >= s.viewport[0], "{left} {}", s.viewport[0]);
-    assert!(thumb(&w, PAGES, "scroll-bar-x").is_none());
+    let mut w = with_bars("tracemonkey.pdf", ScrollBars::Always);
+    let [x, y, wide, tall] = thumb(&w, "pages-area", "scroll-bar").unwrap();
+    assert!(wide < tall && (wide - 11.0).abs() < 0.1, "{wide} {tall}");
+    // Its strip ends the pages.
+    let (area, strip) = area_and_strip(&w);
+    assert_eq!(area[0] + area[2], strip[0]);
+    assert_eq!(strip[2], 17.0);
+    assert_eq!((x, y), (strip[0] + 3.0, strip[1] + 3.0));
+    assert!(thumb(&w, "pages-area", "scroll-bar-x").is_none());
 
     // It follows a swipe.
     w.fling(OVER_PAGES, (0.0, -40.0), false);
     w.frames(120);
-    let lower = thumb(&w, PAGES, "scroll-bar").unwrap()[1];
+    let lower = thumb(&w, "pages-area", "scroll-bar").unwrap()[1];
     assert!(lower > y + 5.0, "{y} {lower}");
 
     // Dragged down, it scrolls to the end, and ends a coast.
     w.fling(OVER_PAGES, (0.0, 20.0), false);
-    let [x, y, wide, tall] = thumb(&w, PAGES, "scroll-bar").unwrap();
-    let grip = (x + wide / 2.0, y + tall / 2.0);
+    let grip = middle(thumb(&w, "pages-area", "scroll-bar").unwrap());
     w.drag(grip, (grip.0, grip.1 + 3000.0));
     w.frames(30);
     let s = &w.rt.state;
@@ -1540,48 +1556,154 @@ fn a_scroll_bar_beside_the_pages_scrolls_them() {
     assert!(!s.glide.is_active());
     assert_eq!(s.current(), 13);
 
+    // There it stops short of the window's rounded corner.
+    let [_, y, _, tall] = thumb(&w, "pages-area", "scroll-bar").unwrap();
+    let left = strip[1] + strip[3] - y - tall;
+    let corner = if cfg!(target_os = "macos") { 10.5 } else { 3.0 };
+    assert!((left - corner).abs() < 0.1, "{left}");
+
     // Above it, a click goes back by about a screenful, or there, as the system would have it.
-    let x = thumb(&w, PAGES, "scroll-bar").unwrap()[0] + wide / 2.0;
-    w.rt.pointer_move(x, 200.0);
-    w.rt.pointer_down(x, 200.0);
+    w.rt.pointer_move(grip.0, 200.0);
+    w.rt.pointer_down(grip.0, 200.0);
     w.frames(1);
-    w.rt.pointer_up(x, 200.0);
+    w.rt.pointer_up(grip.0, 200.0);
     w.frames(60);
-    assert!(w.rt.state.offset[1] < end - 300.0);
+    let once = w.rt.state.offset[1];
+    assert!(once < end - 300.0);
+
+    // Held there, it goes on until the thumb is under the pointer.
+    w.rt.pointer_move(grip.0, 200.0);
+    w.rt.pointer_down(grip.0, 200.0);
+    w.frames(240);
+    let [_, y, _, tall] = thumb(&w, "pages-area", "scroll-bar").unwrap();
+    assert!(y <= 200.0 && 200.0 <= y + tall, "{y} {tall}");
+    w.rt.pointer_up(grip.0, 200.0);
+
+    // A swipe over it scrolls the pages.
+    let from = w.rt.state.offset[1];
+    w.swipe((grip.0, 500.0), (0.0, -30.0), true);
+    w.frames(30);
+    assert!(w.rt.state.offset[1] > from + 200.0);
+}
+
+#[test]
+fn a_scroll_bar_is_shorter_while_pages_bounce() {
+    let mut w = with_bars("tracemonkey.pdf", ScrollBars::Always);
+    let bar = |w: &Window| {
+        let [_, y, _, h] = thumb(w, "pages-area", "scroll-bar").unwrap();
+        (y, y + h)
+    };
+    // Past the top its lower end moves, and past the bottom its upper one.
+    for by in [120.0, -120.0] {
+        if by < 0.0 {
+            let grip = middle(thumb(&w, "pages-area", "scroll-bar").unwrap());
+            w.drag(grip, (grip.0, grip.1 + 3000.0));
+            w.frames(30);
+        }
+        let (top, bottom) = bar(&w);
+        w.swipe(OVER_PAGES, (0.0, by), false);
+        let past = w.rt.state.glide.shift.get()[1].abs();
+        assert!(past > 50.0, "{past}");
+        let less = (bottom - top) * past / w.rt.state.viewport[1];
+        let (up, down) = bar(&w);
+        let moved = if by > 0.0 { (0.0, less) } else { (less, 0.0) };
+        assert!((up - top - moved.0).abs() < 0.2, "{top} {up} {less}");
+        assert!(
+            (bottom - down - moved.1).abs() < 0.2,
+            "{bottom} {down} {less}"
+        );
+        // Let go, it bounces back with the pages, frame by frame.
+        let event = WheelEvent::new(0.0, 0.0).at(OVER_PAGES.0, OVER_PAGES.1);
+        w.rt.wheel_event(event.phase(GesturePhase::Ended).precise(true));
+        for _ in 0..12 {
+            w.frames(1);
+            let past = w.rt.state.glide.shift.get()[1].abs();
+            assert!(past > 0.0);
+            let (up, down) = bar(&w);
+            let short = (bottom - top) - (down - up);
+            let less = (bottom - top) * past / w.rt.state.viewport[1];
+            assert!((short - less).abs() < 0.2, "{short} {less}");
+        }
+        w.frames(120);
+        let (up, down) = bar(&w);
+        assert!((up - top).abs() < 0.1 && (bottom - down).abs() < 0.1);
+    }
+}
+
+#[test]
+fn a_scroll_bar_that_fades_is_thin_until_pointed_at() {
+    let mut w = with_bars("tracemonkey.pdf", ScrollBars::WhenScrolling);
+    let shown = |w: &Window| thumb(w, "pages-area", "scroll-bar").is_some();
+    assert!(!w.has("strip"));
+    assert!(!shown(&w));
+    w.fling(OVER_PAGES, (0.0, -20.0), false);
+    w.frames(5);
+    assert!(shown(&w));
+    let at = thumb(&w, "pages-area", "scroll-bar").unwrap();
+    assert!((at[2] - 6.0).abs() < 0.1, "{at:?}");
+    // It widens to the left, and stays while the pointer does.
+    let over = middle(at);
+    w.rt.pointer_move(over.0, over.1);
+    w.frames(180);
+    let now = thumb(&w, "pages-area", "scroll-bar").unwrap();
+    assert!((now[2] - 11.0).abs() < 0.1, "{now:?}");
+    assert!((now[0] + now[2] - at[0] - at[2]).abs() < 0.1);
+    assert!(shown(&w));
+    w.rt.pointer_move(OVER_PAGES.0, OVER_PAGES.1);
+    w.frames(120);
+    assert!(!shown(&w));
+    // Faded, it doesn't take the pointer.
+    w.rt.pointer_move(over.0, over.1);
+    w.frames(30);
+    assert!(!shown(&w));
+    let from = w.rt.state.offset;
+    w.drag(over, (over.0, over.1 + 200.0));
+    w.frames(30);
+    assert_eq!(w.rt.state.offset, from);
 }
 
 #[test]
 fn a_scroll_bar_below_shows_when_pages_are_wider_than_the_window() {
-    let mut w = with_bars("tracemonkey.pdf");
+    let mut w = with_bars("tracemonkey.pdf", ScrollBars::Always);
+    let tall = w.rt.state.viewport[1];
     for _ in 0..8 {
         w.command('=');
     }
     w.frames(60);
-    let [x, y, wide, tall] = thumb(&w, PAGES, "scroll-bar-x").unwrap();
-    assert!(wide > tall);
+    assert_eq!(w.rt.state.viewport[1], tall - 17.0);
+    let at = thumb(&w, "pages-area", "scroll-bar-x").unwrap();
+    assert!(at[2] > at[3]);
     let from = w.rt.state.offset;
-    let grip = (x + wide / 2.0, y + tall / 2.0);
+    let grip = middle(at);
     w.drag(grip, (grip.0 + 60.0, grip.1));
     w.frames(30);
     let to = w.rt.state.offset;
     assert!(to[0] > from[0] + 20.0, "{from:?} {to:?}");
     assert_eq!(to[1], from[1]);
+    w.command('0');
+    w.frames(60);
+    assert!(thumb(&w, "pages-area", "scroll-bar-x").is_none());
+    assert_eq!(w.rt.state.viewport[1], tall);
 }
 
 #[test]
 fn the_side_panel_has_a_scroll_bar_and_a_presentation_none() {
-    let mut w = with_bars("tracemonkey.pdf");
+    let mut w = with_bars("tracemonkey.pdf", ScrollBars::Always);
     w.key(Key::Function(4), Mods::default());
     w.frames(30);
-    let [x, y, wide, tall] = thumb(&w, "thumbs", "scroll-bar").unwrap();
-    let grip = (x + wide / 2.0, y + tall / 2.0);
+    let grip = middle(thumb(&w, "side-area", "scroll-bar").unwrap());
     let pages = w.rt.state.offset;
     w.drag(grip, (grip.0, grip.1 + 3000.0));
     w.frames(30);
     assert!(w.rt.state.thumbs_scroll[0] > 300.0);
     assert_eq!(w.rt.state.offset, pages);
+    // The next list is its own.
+    w.rt.state.show_panel(Some(Panel::Layers));
+    w.rt.invalidate();
+    w.frames(30);
+    assert!(thumb(&w, "side-area", "scroll-bar").is_none());
 
     w.present();
     w.frames(30);
-    assert!(thumb(&w, PAGES, "scroll-bar").is_none());
+    assert!(thumb(&w, "pages-area", "scroll-bar").is_none() && !w.has("strip"));
 }

@@ -1,6 +1,6 @@
 //! The viewer's state and what the user can do to it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -14,14 +14,16 @@ use pdf_core::{
 };
 use rune::{
     FileDialogOptions, GesturePhase, LiveRegion, Pixels, PointerMode, PositionedText, ScrollPos,
-    ScrollSource, SystemContrast, TextEdit, Tx, WakeKey, Waker, WheelEvent,
+    ScrollSource, TextEdit, Tx, WakeKey, Waker, WheelEvent,
 };
 
 use crate::access;
+use crate::bars::{self, Bar, Go, Of, Place as BarPlace};
 use crate::find::{Find, Found};
 use crate::glide::{self, Glide};
 use crate::layout::{
-    CSS_UNITS, Layout, MAX_ZOOM, MIN_ZOOM, Scroll, Spread, Zoom, overlap, step_zoom,
+    CSS_UNITS, GAP, Layout, MAX_ZOOM, MIN_ZOOM, SIDE_PADDING, Scroll, Spread, Zoom, overlap,
+    step_zoom,
 };
 use crate::places::{self, View};
 use crate::sidebar;
@@ -181,10 +183,13 @@ pub struct Viewer {
     side_at: ScrollPos,
     /// Noted by the view, which is what can ask for it.
     pub reduced_motion: Cell<bool>,
-    /// The room to leave for a vertical scroll bar. None if they show only while scrolling, which
-    /// they do over the content.
-    pub bar_room: Cell<f32>,
-    pub contrast: Cell<Option<SystemContrast>>,
+    /// The scroll bars of the pages, down and across, and of the side panel.
+    bars: RefCell<[Bar; 3]>,
+    pub bar_look: Cell<bars::Look>,
+    /// The room at the right and below that scroll bars need, and what they had when the size of
+    /// the viewport was last heard.
+    bar_rooms: [f32; 2],
+    rooms_heard: [f32; 2],
     /// Bring the current page's thumbnail into view once the size of the list is known.
     follow_thumbs: bool,
 }
@@ -429,8 +434,10 @@ impl Viewer {
             side_glide: Glide::new(),
             side_at: ScrollPos::default(),
             reduced_motion: Cell::new(false),
-            bar_room: Cell::new(0.0),
-            contrast: Cell::new(None),
+            bars: RefCell::new([Of::Pages, Of::PagesAcross, Of::Side].map(Bar::new)),
+            bar_look: Cell::default(),
+            bar_rooms: [bars::ROOM, 0.0],
+            rooms_heard: [0.0; 2],
             follow_thumbs: false,
         }
     }
@@ -662,6 +669,7 @@ impl Viewer {
         self.panel = panel;
         self.follow_thumbs = true;
         self.side_glide.stop();
+        self.side_at = ScrollPos::default();
     }
 
     fn go_to_start(&mut self, tx: &mut Tx) {
@@ -833,6 +841,11 @@ impl Viewer {
             })
             .collect();
         let layout = Layout::new(&sizes, self.scroll, self.spread, self.viewport, current);
+        if self.presenting.is_none() {
+            let gap = [SIDE_PADDING, 2.0 * GAP];
+            let grow = (!matches!(self.zoom, Zoom::Scale(_))).then_some(gap);
+            self.bar_rooms = bars::rooms(self.rooms_heard, self.viewport, layout.needs, grow);
+        }
         if let Some(open) = &mut self.doc {
             open.layout = layout;
         }
@@ -886,6 +899,7 @@ impl Viewer {
             limit(y, open.layout.size[1], self.viewport[1]),
         ];
         tx.scroll_to_instant(PAGES, self.offset[0], self.offset[1]);
+        self.follow_bars(Some(tx.clock()));
         self.refresh(tx)
     }
 
@@ -907,6 +921,7 @@ impl Viewer {
         let max = [w - self.viewport[0], h - self.viewport[1]];
         self.glide.bounces = !self.reduced_motion.get();
         let taken = follow(&mut self.glide, e, (self.offset, max, self.viewport), tx);
+        self.follow_bars(Some(tx.clock()));
         if taken != Some(true) || !self.move_to(self.glide.offset(), tx) {
             tx.live_only();
         }
@@ -928,16 +943,122 @@ impl Viewer {
         if taken == Some(true) {
             tx.scroll_to_instant(key, 0.0, self.side_glide.offset()[1]);
         }
+        self.follow_bars(Some(tx.clock()));
         tx.live_only();
         taken.is_some()
     }
 
     /// The list in the side panel scrolled or changed size.
-    pub fn side_scrolled(&mut self, at: ScrollPos) {
+    pub fn side_scrolled(&mut self, at: ScrollPos, now: f64) {
         if at.source == ScrollSource::Direct {
             self.side_glide.stop();
         }
         self.side_at = at;
+        self.follow_bars(Some(now));
+    }
+
+    // Scroll bars
+
+    pub fn bar(&self, of: Of) -> RefMut<'_, Bar> {
+        RefMut::map(self.bars.borrow_mut(), |bars| &mut bars[of as usize])
+    }
+
+    /// The room that the bars of the pages take at the right and below.
+    pub fn bar_rooms(&self) -> [f32; 2] {
+        if self.bar_look.get().over || self.presenting.is_some() {
+            [0.0; 2]
+        } else {
+            self.bar_rooms
+        }
+    }
+
+    /// The room for the one in the side panel, which is there even when nothing overflows.
+    pub fn side_room(&self) -> f32 {
+        if self.bar_look.get().over {
+            0.0
+        } else {
+            bars::ROOM
+        }
+    }
+
+    /// Moves the bars to where things are. Those that show only then do if something has moved by
+    /// the time `now`.
+    pub fn follow_bars(&self, now: Option<f64>) {
+        let follow = |of: Of, offset: f32, view: f32, content: f32, shift: f32| {
+            let end = (content - view).max(0.0);
+            let place = BarPlace {
+                offset: offset.clamp(0.0, end),
+                view,
+                content,
+                // Of a stretch either Rune or the glide knows.
+                past: offset - offset.clamp(0.0, end) - shift,
+            };
+            self.bar(of).follow(place, now);
+        };
+        if let Some(open) = &self.doc {
+            let shift = self.glide.shift.get();
+            for of in [Of::Pages, Of::PagesAcross] {
+                let i = of.axis();
+                follow(
+                    of,
+                    self.offset[i],
+                    self.viewport[i],
+                    open.layout.size[i],
+                    shift[i],
+                );
+            }
+        }
+        let (at, glide) = (&self.side_at, &self.side_glide);
+        let from = if glide.is_active() {
+            glide.offset()
+        } else {
+            at.offset
+        };
+        follow(
+            Of::Side,
+            from[1],
+            at.viewport[1],
+            at.max[1] + at.viewport[1],
+            glide.shift.get()[1],
+        );
+    }
+
+    /// Scrolls as a scroll bar asks.
+    pub fn scroll_by_bar(&mut self, of: Of, go: Go, tx: &mut Tx) {
+        match (of, go) {
+            (Of::Side, _) => {
+                self.side_glide.stop();
+                if let Some(panel) = self.panel {
+                    match go {
+                        Go::To(y) => tx.scroll_to_instant(panel.list(), 0.0, y),
+                        Go::Page(by) => tx.scroll_page(panel.list(), by),
+                    }
+                }
+                tx.live_only();
+            }
+            (_, Go::To(to)) => {
+                let mut offset = self.offset;
+                offset[of.axis()] = to;
+                self.scroll_by_hand(offset, tx);
+            }
+            (Of::PagesAcross, Go::Page(by)) => {
+                let [x, y] = self.offset;
+                self.scroll_by_hand([x + 0.9 * self.viewport[0] * by as f32, y], tx);
+            }
+            (Of::Pages, Go::Page(by)) => {
+                self.glide.stop();
+                tx.scroll_page(PAGES, by);
+                tx.live_only();
+            }
+        }
+    }
+
+    pub fn wheel_over_bar(&mut self, of: Of, e: &WheelEvent, tx: &mut Tx) -> bool {
+        match (of, self.panel) {
+            (Of::Side, Some(panel)) => self.wheel_over_side(panel.list(), e, tx),
+            (Of::Side, None) => false,
+            _ => self.wheel_over_pages(e, tx),
+        }
     }
 
     /// Moves on what coasts or springs back. Returns whether anything else has to change.
@@ -962,6 +1083,7 @@ impl Viewer {
             }
         }
         if self.glide.is_moving() || self.side_glide.is_moving() {
+            self.follow_bars(Some(now));
             tx.wake_after(Duration::ZERO);
         }
         changed
@@ -990,6 +1112,7 @@ impl Viewer {
             let anchor = [at.viewport[0] / 2.0, 0.0];
             let place = self.place_at(anchor);
             self.viewport = at.viewport;
+            self.rooms_heard = self.bar_rooms();
             if self.doc.as_ref().is_some_and(|d| d.start.is_some()) {
                 return self.go_to_start(tx);
             }
@@ -1010,6 +1133,7 @@ impl Viewer {
         }
         self.glide.stop();
         self.offset = at.offset;
+        self.follow_bars(Some(tx.clock()));
         if !self.refresh(tx) {
             tx.live_only();
         }
@@ -1151,7 +1275,7 @@ impl Viewer {
 
     /// The thumbnail list scrolled or changed size.
     pub fn thumbs_scrolled(&mut self, at: ScrollPos, tx: &mut Tx) {
-        self.side_scrolled(at);
+        self.side_scrolled(at, tx.clock());
         self.thumbs_scroll = [at.offset[1], at.viewport[1]];
         if std::mem::take(&mut self.follow_thumbs) {
             self.follow_thumb(tx);

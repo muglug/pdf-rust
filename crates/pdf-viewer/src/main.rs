@@ -2,6 +2,7 @@
 
 mod access;
 mod app;
+mod bars;
 mod dialogs;
 mod find;
 mod glide;

@@ -9,8 +9,7 @@ use rune::{
     text_input,
 };
 use rune_kit::{
-    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, ScrollBar,
-    ScrollBarStyle, Select, TextInput,
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Select, TextInput,
 };
 
 use crate::access::{self, Control, Node, Role};
@@ -18,6 +17,7 @@ use crate::app::{
     ColorChoice, FIND_INPUT, Open, PAGE_INPUT, PAGES, Page, Panel, Popup, SHEET, THUMB_WIDTH,
     Viewer,
 };
+use crate::bars::{self, Look, Of};
 use crate::find::Wrapped;
 use crate::icons;
 use crate::layout::{CSS_UNITS, Scroll, Spread, Zoom};
@@ -44,12 +44,12 @@ pub fn view(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
     }
     note_system_colors(s, contrast);
     s.reduced_motion.set(cx.is_reduced_motion());
-    s.contrast.set(contrast);
-    s.bar_room.set(if cx.overlay_scroll_bars() {
-        0.0
-    } else {
-        bar_look(s, &k).strip()
+    s.bar_look.set(Look {
+        over: cx.overlay_scroll_bars(),
+        rounded: cfg!(target_os = "macos") && !cx.is_full_screen(),
+        contrast,
     });
+    restyle_bars(s, cx.system_dark());
     // Every control can be reached with Tab, as in a browser.
     cx.web_focus();
     let mut layer = Vec::new();
@@ -655,33 +655,60 @@ fn pages(s: &Viewer, k: &Kit) -> El {
         if s.hand_tool {
             area = area.cursor(Cursor::Grab).on_drag(pan);
         }
-        let room = s.bar_room.get();
-        // The one below stays over the pages: making room for it would change how they fit, and
-        // so whether it's needed.
-        area.on_wheel(begin)
-            .scroll_bars_xy_styled(bar_style(s, k), bar_look(s, k).horizontal())
-            .pr(room)
+        with_bars(s, area.on_wheel(begin), k)
     }
 }
 
-fn bar_look(s: &Viewer, k: &Kit) -> ScrollBarStyle {
-    // These greys show on white pages as well as on what is around them, light or dark.
-    ScrollBarStyle::from_kit(k)
-        .thumb(Color::srgb_u8(132, 132, 136))
-        .thumb_hover(Color::srgb_u8(110, 110, 115))
-        .width(8.0)
-        .system_contrast(s.contrast.get())
+/// Puts scroll bars at the side of the pages and below them. Those that always show have a strip
+/// of their own there, which ends the pages and their shadows.
+fn with_bars(s: &Viewer, area: El, k: &Kit) -> El {
+    let [right, below] = s.bar_rooms();
+    let mut out = el()
+        .key("pages-area")
+        .w_full()
+        .h_full()
+        .pr(right)
+        .pb(below)
+        .child(area);
+    let strip = |key: &'static str| el().key(key).fill(k.c.bg_base);
+    if right > 0.0 {
+        let at = strip("strip").w(right);
+        out = out.child(at.pin(None, Some(0.0), Some(0.0), Some(0.0)));
+    }
+    if below > 0.0 {
+        let at = strip("strip-x").h(below);
+        out = out.child(at.pin(Some(0.0), None, Some(0.0), Some(0.0)));
+    }
+    for (of, other) in [(Of::Pages, below), (Of::PagesAcross, right)] {
+        let bar = s.bar(of);
+        if bar.overflows() {
+            out = out.child(bar.view(PAGES, other, k));
+        }
+    }
+    out
 }
 
-/// How a vertical scroll bar looks. Where the system always shows them, they are beside what they
-/// scroll, in the room of `Viewer::bar_room`.
-pub fn bar_style(s: &Viewer, k: &Kit) -> ScrollBarStyle {
-    let bar = bar_look(s, k);
-    if s.bar_room.get() > 0.0 {
-        bar.gutter()
+/// Tells the scroll bars how they look, and where they are.
+fn restyle_bars(s: &Viewer, dark: bool) {
+    let look = s.bar_look.get();
+    s.follow_bars(None);
+    let overflows = |of: Of| s.bar(of).overflows();
+    let (down, across) = (overflows(Of::Pages), overflows(Of::PagesAcross));
+    // Short of the other bar, if that doesn't have its own room, or of the window's corner.
+    let end = |other: bool| match (other, look.over) {
+        (true, true) => bars::ROOM,
+        (true, false) => 0.0,
+        (false, _) => bars::corner(look),
+    };
+    let start = if s.panel.is_some() {
+        0.0
     } else {
-        bar
-    }
+        bars::corner(look)
+    };
+    s.bar(Of::Pages).restyle(look, dark, [0.0, end(across)]);
+    s.bar(Of::PagesAcross)
+        .restyle(look, dark, [start, end(down)]);
+    s.bar(Of::Side).restyle(look, dark, [0.0; 2]);
 }
 
 /// Drags the pages about with the hand tool.

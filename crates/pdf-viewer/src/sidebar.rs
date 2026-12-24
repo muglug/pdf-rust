@@ -2,11 +2,12 @@
 
 use pdf_core::{Action, OutlineItem};
 use rune::{Cursor, El, Phase, ScrollSpec, Span, Tx, col, el, icon, rich, row, text};
-use rune_kit::{Button, ButtonVariant, Checkbox, IconButton, IconButtonVariant, Kit, ScrollBar};
+use rune_kit::{Button, ButtonVariant, Checkbox, IconButton, IconButtonVariant, Kit};
 
 use crate::app::{ATTACHMENTS, LAYERS, OUTLINE, Open, Panel, THUMB_WIDTH, THUMBS, Viewer};
+use crate::bars::Of;
 use crate::icons;
-use crate::view::{THUMB_CELL, bar_style};
+use crate::view::THUMB_CELL;
 
 const LABEL_HEIGHT: f32 = 24.0;
 pub const ROW: f32 = 26.0;
@@ -104,7 +105,7 @@ pub struct ThumbRows {
 impl ThumbRows {
     pub fn new(s: &Viewer, open: &Open) -> Self {
         let mut rows = Self {
-            across: (((s.panel_width - s.bar_room.get()) / THUMB_CELL) as usize).max(1),
+            across: (((s.panel_width - s.side_room()) / THUMB_CELL) as usize).max(1),
             count: open.doc.page_count(),
             tops: Vec::new(),
             heights: Vec::new(),
@@ -157,10 +158,23 @@ fn thumbnails(s: &Viewer, open: &Open, k: &Kit) -> El {
         }
         sheet = sheet.child(line);
     }
-    list(s, el().key(THUMBS).w_full(), THUMBS, sheet)
-        .on_scroll_offset_state(|s: &mut Viewer, at, tx| s.thumbs_scrolled(at, tx))
-        .scroll_bar_styled(bar_style(s, k))
-        .pr(s.bar_room.get())
+    let area = list(s, el().key(THUMBS), THUMBS, sheet)
+        .on_scroll_offset_state(|s: &mut Viewer, at, tx| s.thumbs_scrolled(at, tx));
+    with_bar(s, area, THUMBS, k)
+}
+
+/// Puts a scroll bar at the side of a list, over it or in room of its own.
+fn with_bar(s: &Viewer, area: El, key: &str, k: &Kit) -> El {
+    let bar = s.bar(Of::Side);
+    let mut out = col()
+        .key("side-area")
+        .w_full()
+        .pr(s.side_room())
+        .child(area.w_full().grow(1.0).min_h(0.0));
+    if bar.overflows() {
+        out = out.child(bar.view(key, 0.0, k));
+    }
+    out
 }
 
 /// Makes `area` a scrolling list with `sheet` in it.
@@ -281,20 +295,14 @@ fn outline(s: &Viewer, open: &Open, k: &Kit) -> El {
                 .filter(|(i, _)| near(*i))
                 .map(|(i, r)| outline_row(open, r, k).absolute(0.0, i as f32 * ROW)),
         );
-    col().key("outline-panel").w_full().child(bar).child(
-        list(
-            s,
-            el().key(OUTLINE).w_full().grow(1.0).min_h(0.0),
-            OUTLINE,
-            sheet,
-        )
-        .on_scroll_offset_state(|s: &mut Viewer, at, _| {
-            s.side_scrolled(at);
+    let area = list(s, el().key(OUTLINE), OUTLINE, sheet).on_scroll_offset_state(
+        |s: &mut Viewer, at, tx| {
+            s.side_scrolled(at, tx.clock());
             s.outline_scroll = [at.offset[1], at.viewport[1]];
-        })
-        .scroll_bar_styled(bar_style(s, k))
-        .pr(s.bar_room.get()),
-    )
+        },
+    );
+    let area = with_bar(s, area, OUTLINE, k).grow(1.0).min_h(0.0);
+    col().key("outline-panel").w_full().child(bar).child(area)
 }
 
 fn outline_row(open: &Open, row_: &OutlineRow<'_>, k: &Kit) -> El {
@@ -405,10 +413,9 @@ fn attachments(s: &Viewer, open: &Open, k: &Kit) -> El {
         line
     });
     let sheet = col().key("attachment-sheet").w_full().children(rows);
-    list(s, col().key(ATTACHMENTS).w_full(), ATTACHMENTS, sheet)
-        .on_scroll_offset_state(|s: &mut Viewer, at, _| s.side_scrolled(at))
-        .scroll_bar_styled(bar_style(s, k))
-        .pr(s.bar_room.get())
+    let area = list(s, col().key(ATTACHMENTS), ATTACHMENTS, sheet)
+        .on_scroll_offset_state(|s: &mut Viewer, at, tx| s.side_scrolled(at, tx.clock()));
+    with_bar(s, area, ATTACHMENTS, k)
 }
 
 fn layers(s: &Viewer, open: &Open, k: &Kit) -> El {
@@ -450,8 +457,7 @@ fn layers(s: &Viewer, open: &Open, k: &Kit) -> El {
         .w_full()
         .child(row().px(8.0).child(reset))
         .children(rows);
-    list(s, col().key(LAYERS).w_full(), LAYERS, sheet)
-        .on_scroll_offset_state(|s: &mut Viewer, at, _| s.side_scrolled(at))
-        .scroll_bar_styled(bar_style(s, k))
-        .pr(s.bar_room.get())
+    let area = list(s, col().key(LAYERS), LAYERS, sheet)
+        .on_scroll_offset_state(|s: &mut Viewer, at, tx| s.side_scrolled(at, tx.clock()));
+    with_bar(s, area, LAYERS, k)
 }

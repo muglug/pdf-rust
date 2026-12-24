@@ -10,7 +10,7 @@ pub const CSS_UNITS: f32 = 96.0 / 72.0;
 pub const MIN_ZOOM: f32 = 0.1;
 pub const MAX_ZOOM: f32 = 10.0;
 const MAX_AUTO_ZOOM: f32 = 1.25;
-const SIDE_PADDING: f32 = 40.0;
+pub const SIDE_PADDING: f32 = 40.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Scroll {
@@ -107,6 +107,8 @@ pub struct Layout {
     /// `[x, y, w, h]` of each page, or `None` for those another page hides.
     pub pages: Vec<Option<[f32; 4]>>,
     pub size: [f32; 2],
+    /// The least room that shows all of them. The size is no smaller than the window.
+    pub needs: [f32; 2],
 }
 
 impl Layout {
@@ -134,7 +136,8 @@ impl Layout {
             |row: &Range<usize>| sizes[row.clone()].iter().map(|s| s.0 + GAP).sum::<f32>() + GAP;
         let row_height =
             |row: &Range<usize>| sizes[row.clone()].iter().map(|s| s.1).fold(0.0, f32::max);
-        let width = rows.iter().map(row_width).fold(viewport[0], f32::max);
+        let widest = rows.iter().map(row_width).fold(0.0, f32::max);
+        let width = widest.max(viewport[0]);
         let total: f32 = rows.iter().map(|r| row_height(r) + GAP).sum::<f32>() + GAP;
         // One row sits in the middle of the window, as a slide does.
         let mut y = match scroll {
@@ -157,6 +160,7 @@ impl Layout {
         Self {
             pages,
             size: [width, height],
+            needs: [widest, total],
         }
     }
 
