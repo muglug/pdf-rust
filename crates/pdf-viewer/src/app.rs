@@ -2291,7 +2291,14 @@ impl Drop for Viewer {
     }
 }
 
-/// Shows the system's own print dialog, so nothing is printed without the user agreeing to it.
+/// Shows the browser's own print dialog, so nothing is printed without the user agreeing to it.
+#[cfg(target_arch = "wasm32")]
+fn print(file: Vec<u8>, _: String) -> Result<(), String> {
+    crate::web::print(&file)
+}
+
+/// The same, of the system.
+#[cfg(not(target_arch = "wasm32"))]
 fn print(file: Vec<u8>, name: String) -> Result<(), String> {
     let job = rune::print::PrintJob::pdf(file).job_name(name);
     job.print().map(|_| ()).map_err(|e| e.to_string())

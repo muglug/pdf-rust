@@ -145,16 +145,37 @@ fn major_version(plist: &str) -> Option<u32> {
     rest.split(['.', '<']).next()?.trim().parse().ok()
 }
 
-/// How far content stretches when pulled `pull` past an edge of a view `view` long.
-fn stretch(pull: f64, view: f64) -> f64 {
-    pull * GIVE / (1.0 + pull.abs() * GIVE / view)
+/// What holds content at its ends.
+#[derive(Clone, Copy)]
+struct Elastic {
+    give: f64,
+    spring: f64,
 }
 
-/// The pull behind a stretch.
-fn pull(stretch: f64, view: f64) -> f64 {
-    // It never quite gets as far as the length of the view.
-    let stretch = stretch.clamp(-0.99 * view, 0.99 * view);
-    stretch / GIVE / (1.0 - stretch.abs() / view)
+/// As Preview has it.
+const HEARD: Elastic = Elastic {
+    give: GIVE,
+    spring: SPRING,
+};
+/// In a browser it's stiffer. That fingers left is noticed late there, and the system's coasting is
+/// harder than Preview's, so with the same give content would go up to twice as far.
+const UNHEARD: Elastic = Elastic {
+    give: 0.045,
+    spring: 18.0,
+};
+
+impl Elastic {
+    /// How far content stretches when pulled `pull` past an edge of a view `view` long.
+    fn stretch(self, pull: f64, view: f64) -> f64 {
+        pull * self.give / (1.0 + pull.abs() * self.give / view)
+    }
+
+    /// The pull behind a stretch.
+    fn pull(self, stretch: f64, view: f64) -> f64 {
+        // It never quite gets as far as the length of the view.
+        let stretch = stretch.clamp(-0.99 * view, 0.99 * view);
+        stretch / self.give / (1.0 - stretch.abs() / view)
+    }
 }
 
 /// How far content that starts at `speed` has come after `t` seconds, and its speed then.
@@ -290,6 +311,10 @@ impl Glide {
             .set([0, 1].map(|i| offset[i] - self.at[i] as f32));
     }
 
+    fn elastic(&self) -> Elastic {
+        if self.unheard { UNHEARD } else { HEARD }
+    }
+
     fn past(&self, axis: usize) -> f64 {
         self.at[axis] - self.at[axis].clamp(0.0, self.max[axis])
     }
@@ -353,7 +378,7 @@ impl Glide {
         let pulled = if self.caught && past * by < 0.0 {
             past + by
         } else {
-            pull(past, view) + by
+            self.elastic().pull(past, view) + by
         };
         let eased = self.caught && past * by < 0.0 && past * pulled > 0.0;
         let to = edge + pulled;
@@ -361,7 +386,7 @@ impl Glide {
         self.at[axis] = if eased {
             to
         } else if self.bounces {
-            end + stretch(to - end, view)
+            end + self.elastic().stretch(to - end, view)
         } else {
             end
         };
@@ -388,7 +413,7 @@ impl Glide {
         let is_scrolling = self.max[axis] >= 0.5 && time - self.heard <= RESTED;
         let speed = if is_scrolling { self.speed } else { 0.0 };
         let (from, past) = (self.at[axis], self.past(axis));
-        let returns = past * speed < 0.0 && speed.abs() > SPRING * past.abs();
+        let returns = past * speed < 0.0 && speed.abs() > self.elastic().spring * past.abs();
         self.motion = if past != 0.0 && !returns {
             // The way back is the spring's alone.
             let speed = if past * speed > 0.0 { speed } else { 0.0 };
@@ -447,8 +472,9 @@ impl Glide {
         } else {
             // The fingers left a little ago, so go on as fast as it was seen to move.
             let view = self.view[axis];
-            let give = GIVE / (1.0 + pull(past, view).abs() * GIVE / view).powi(2);
-            (speed * give + SPRING * past) / IMPACT
+            let Elastic { give, spring } = self.elastic();
+            let give = give * (1.0 - past.abs() / view).powi(2);
+            (speed * give + spring * past) / IMPACT
         };
         self.fingers = false;
         self.spent = true;
@@ -543,10 +569,11 @@ impl Glide {
         }
         if let Motion::Springing { from, speed, since } = self.motion {
             let t = (now - since).max(0.0);
-            let past = (from + IMPACT * speed * t) * (-SPRING * t).exp();
+            let spring = self.elastic().spring;
+            let past = (from + IMPACT * speed * t) * (-spring * t).exp();
             let end = self.at[axis].clamp(0.0, max);
             // On its way out it starts from nothing.
-            if past.abs() < 0.25 && t > 1.0 / SPRING {
+            if past.abs() < 0.25 && t > 1.0 / spring {
                 self.at[axis] = end;
                 self.motion = Motion::Still;
             } else {
@@ -598,9 +625,9 @@ pub mod tests {
             (400.0, 28.571_428_571),
             (1200.0, 78.260_869_565),
         ] {
-            assert!((stretch(pulled, 600.0) - stretched).abs() < 1e-6);
-            assert!((stretch(-pulled, 600.0) + stretched).abs() < 1e-6);
-            assert!((pull(stretched, 600.0) - pulled).abs() < 1e-5);
+            assert!((HEARD.stretch(pulled, 600.0) - stretched).abs() < 1e-6);
+            assert!((HEARD.stretch(-pulled, 600.0) + stretched).abs() < 1e-6);
+            assert!((HEARD.pull(stretched, 600.0) - pulled).abs() < 1e-5);
         }
         let mut g = glide(0.0);
         drag(&mut g, 10.0, 40, 0.0);
@@ -733,7 +760,7 @@ pub mod tests {
         let mut g = glide(0.0);
         let time = drag(&mut g, 10.0, 40, 0.0);
         let time = drag(&mut g, -10.0, 20, time);
-        assert!((g.at[1] + stretch(200.0, 600.0)).abs() < 1e-6);
+        assert!((g.at[1] + HEARD.stretch(200.0, 600.0)).abs() < 1e-6);
         drag(&mut g, -10.0, 30, time);
         assert!((g.at[1] - 100.0).abs() < 1e-6);
     }

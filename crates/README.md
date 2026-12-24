@@ -26,12 +26,13 @@ rune bundle -p pdf-viewer --format app
 ## In a browser
 
 ```bash
-rustup target add wasm32-unknown-unknown
+rustup toolchain install nightly -c rust-src -t wasm32-unknown-unknown
 cargo install wasm-bindgen-cli --version 0.2.130
 crates/web-build.sh
 ```
 
-This also needs Python 3.11 or later. It makes a folder of static files, `target/web`, for any web
+This takes a nightly Rust, which can make a smaller build than the version that the rest is built
+with, and Python 3.11 or later. It makes a folder of static files, `target/web`, for any web
 server. Browsers want it over HTTPS or from `localhost`. To try it, run
 `python3 -m http.server -d target/web` and open http://localhost:8000.
 
@@ -42,9 +43,12 @@ app does, except that:
 - A page that takes more than 4 GB of memory to draw, or two minutes, shows an error instead.
 - Chinese, Japanese and Korean text in fonts that aren't embedded doesn't show, as browsers don't
   hand out the system's fonts.
-- It bounces at the ends of a document on Macs only, and content coasts as on any other page there.
-  Browsers don't say when fingers leave the trackpad, so this is told from how scrolling slows down.
-- It is about 24 MB, or 10 MB compressed, so serve it compressed.
+- It bounces at the ends of a document on Macs only, less far than the app, and content coasts as on
+  any other page there. Browsers don't say when fingers leave the trackpad, so this is told from how
+  scrolling slows down.
+
+It is about 21 MB, most of it Rune, so serve it compressed: as 9.5 MB with gzip, or 7 MB with
+Brotli.
 
 ## The viewer
 
@@ -102,6 +106,7 @@ Printing is done by the system. On macOS, a layer that is a whole embedded drawi
 ```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets
+# This one takes `rustup target add wasm32-unknown-unknown`.
 cargo clippy -p pdf-viewer -p pdf-draw --target wasm32-unknown-unknown
 ```
 

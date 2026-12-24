@@ -7,7 +7,10 @@ use js_sys::Uint8Array;
 use js_sys::futures::JsFuture;
 use wasm_bindgen::prelude::Closure;
 use wasm_bindgen::{JsCast, JsValue};
-use web_sys::{Event, PointerEvent, PointerEventInit, Response, Url, WheelEvent};
+use web_sys::{
+    Blob, BlobPropertyBag, Event, HtmlIFrameElement, PointerEvent, PointerEventInit, Response, Url,
+    WheelEvent,
+};
 
 use crate::app::Viewer;
 
@@ -48,6 +51,49 @@ async fn fetch(url: &str) -> Result<Vec<u8>, String> {
     }
     let bytes = JsFuture::from(response.array_buffer().map_err(failed)?).await;
     Ok(Uint8Array::new(&bytes.map_err(failed)?).to_vec())
+}
+
+/// Has the browser print a document, which it can from a frame that shows it. Rune would do the
+/// same, but only along with all that it has for desktop apps, which is a lot to load.
+pub fn print(file: &[u8]) -> Result<(), String> {
+    const FRAME: &str = "print-frame";
+    let failed = |e: JsValue| format!("{e:?}");
+    let page = web_sys::window().and_then(|w| w.document());
+    let page = page.ok_or("there’s no page")?;
+    let body = page.body().ok_or("there’s no page")?;
+    // Browsers don't agree on when they are done with one, so it stays until the next.
+    if let Some(last) = page.get_element_by_id(FRAME) {
+        let last: HtmlIFrameElement = last.unchecked_into();
+        let _ = Url::revoke_object_url(&last.src());
+        last.remove();
+    }
+    let kind = BlobPropertyBag::new();
+    kind.set_type("application/pdf");
+    let parts = js_sys::Array::of1(&Uint8Array::from(file));
+    let blob = Blob::new_with_u8_array_sequence_and_options(&parts, &kind).map_err(failed)?;
+    let frame = page.create_element("iframe").map_err(failed)?;
+    let frame: HtmlIFrameElement = frame.unchecked_into();
+    frame.set_id(FRAME);
+    for (name, value) in [
+        ("aria-hidden", "true"),
+        (
+            "style",
+            "position: fixed; width: 0; height: 0; border: 0; visibility: hidden",
+        ),
+    ] {
+        frame.set_attribute(name, value).map_err(failed)?;
+    }
+    let shown = frame.clone();
+    let show_dialog = Closure::once_into_js(move || {
+        if let Some(window) = shown.content_window() {
+            let _ = window.focus();
+            let _ = window.print();
+        }
+    });
+    frame.set_onload(Some(show_dialog.unchecked_ref()));
+    frame.set_src(&Url::create_object_url_with_blob(&blob).map_err(failed)?);
+    body.append_child(&frame).map_err(failed)?;
+    Ok(())
 }
 
 /// Rune knows where the pointer is once it has moved, and forgets it when it leaves. In between it
