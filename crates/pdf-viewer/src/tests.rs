@@ -1641,7 +1641,7 @@ fn a_scroll_bar_that_fades_is_thin_until_pointed_at() {
     assert!(shown(&w));
     let at = thumb(&w, "pages-area", "scroll-bar").unwrap();
     assert!((at[2] - 6.0).abs() < 0.1, "{at:?}");
-    // It widens to the left, and stays while the pointer does.
+    // It widens to the left, and shows while the pointer is there.
     let over = middle(at);
     w.rt.pointer_move(over.0, over.1);
     w.frames(180);
@@ -1649,7 +1649,19 @@ fn a_scroll_bar_that_fades_is_thin_until_pointed_at() {
     assert!((now[2] - 11.0).abs() < 0.1, "{now:?}");
     assert!((now[0] + now[2] - at[0] - at[2]).abs() < 0.1);
     assert!(shown(&w));
+    // It stays wide until it has faded, also if it scrolls again before.
+    let wide = |w: &Window| thumb(w, "pages-area", "scroll-bar").unwrap()[2];
     w.rt.pointer_move(OVER_PAGES.0, OVER_PAGES.1);
+    w.frames(30);
+    assert!((wide(&w) - 11.0).abs() < 0.1, "{}", wide(&w));
+    w.swipe(OVER_PAGES, (0.0, -5.0), true);
+    w.frames(30);
+    assert!((wide(&w) - 11.0).abs() < 0.1, "{}", wide(&w));
+    w.frames(120);
+    assert!(!shown(&w));
+    // The next time it's thin from the start.
+    w.swipe(OVER_PAGES, (0.0, -5.0), true);
+    assert!((wide(&w) - 6.0).abs() < 0.1, "{}", wide(&w));
     w.frames(120);
     assert!(!shown(&w));
     // Faded, it doesn't take the pointer.

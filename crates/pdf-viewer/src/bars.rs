@@ -113,6 +113,8 @@ pub struct Bar {
     dark: bool,
     hovered: bool,
     grip: Option<Grip>,
+    /// Whether the pointer was on it since it last appeared, if over the content.
+    widened: bool,
     /// Until when it shows, if over the content.
     until: f64,
 }
@@ -133,6 +135,7 @@ impl Bar {
             dark: false,
             hovered: false,
             grip: None,
+            widened: false,
             until: 0.0,
         }
     }
@@ -141,8 +144,12 @@ impl Bar {
         self.place.overflows()
     }
 
+    fn is_held(&self) -> bool {
+        self.hovered || self.grip.is_some()
+    }
+
     fn is_wide(&self) -> bool {
-        !self.look.over || self.hovered || self.grip.is_some()
+        !self.look.over || self.widened || self.is_held()
     }
 
     fn run(&self) -> f32 {
@@ -179,7 +186,8 @@ impl Bar {
     pub fn restyle(&mut self, look: Look, dark: bool, corners: [f32; 2]) {
         self.ends = corners.map(|c| EDGE + c);
         self.dark = dark;
-        if look.over != self.look.over {
+        if look.over != self.look.over || !self.overflows() {
+            (self.hovered, self.grip, self.widened) = (false, None, false);
             self.until = 0.0;
             self.shown.snap(if look.over { 0.0 } else { 1.0 });
         }
@@ -227,10 +235,20 @@ impl Bar {
         if !self.look.over || !self.place.overflows() {
             return;
         }
-        self.until = now + HOLD.as_secs_f64() + FADE;
-        if self.hovered || self.grip.is_some() {
+        if self.is_held() {
+            self.widened = true;
+            self.until = f64::INFINITY;
             self.shown.set(1.0);
         } else {
+            if self.widened && now >= self.until {
+                // It has faded since, and is thin again.
+                self.widened = false;
+                self.draw(false);
+                let (fill, groove) = self.colors();
+                self.fill.snap(fill);
+                self.groove.snap(groove);
+            }
+            self.until = now + HOLD.as_secs_f64() + FADE;
             self.shown.pulse(1.0, 0.0, HOLD);
         }
     }
