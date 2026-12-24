@@ -173,7 +173,7 @@ pub struct Viewer {
     pub thumbs_scroll: [f32; 2],
     /// Offset and height of the outline.
     pub outline_scroll: [f32; 2],
-    /// Whether to scroll by trackpad ourselves, as the system no longer does its part.
+    /// Whether to scroll by trackpad ourselves, as Preview does.
     pub glides: bool,
     pub glide: Glide,
     /// That of the list in the side panel, and where that list is.
@@ -311,13 +311,13 @@ pub struct Place {
 }
 
 /// Moves `glide` by an event, over an area at an offset out of its most, of some size. Returns
-/// whether the event was a trackpad's.
+/// whether that can have scrolled it, or nothing if the event is left to Rune.
 fn follow(
     glide: &mut Glide,
     e: &WheelEvent,
     (offset, max, view): ([f32; 2], [f32; 2], [f32; 2]),
     tx: &mut Tx,
-) -> bool {
+) -> Option<bool> {
     let is_wheel = !e.precise || e.touch;
     if is_wheel && glide.is_moving() {
         // The scroll that the last frame asked for would undo one that Rune begins now.
@@ -326,9 +326,19 @@ fn follow(
         if turned {
             glide.nudge([e.dx, e.dy]);
         }
-        return turned;
+        return turned.then_some(true);
     }
     let time = e.time.unwrap_or_else(|| tx.clock());
+    if !is_wheel {
+        if e.phase == GesturePhase::Began && e.momentum && glide.is_prompt(time) {
+            glide.coast();
+        }
+        // Rune tells of quick swipes as if they were the system's coasting, too.
+        let is_new = e.phase == GesturePhase::Began && !glide.is_prompt(time);
+        if !is_new && glide.system_moves([e.dx, e.dy], e.phase == GesturePhase::Ended) {
+            return Some(false);
+        }
+    }
     if e.phase == GesturePhase::Began && !is_wheel
         // Something else, as a key, scrolled in the middle of a swipe.
         || glide.fingers && !glide.is_active()
@@ -338,7 +348,7 @@ fn follow(
     if is_wheel || !glide.fingers {
         // Some mice are as precise, but don't tell of fingers.
         glide.stop();
-        return false;
+        return None;
     }
     if e.dx != 0.0 || e.dy != 0.0 {
         glide.drag([e.dx, e.dy], time);
@@ -352,7 +362,7 @@ fn follow(
             tx.wake_after(Duration::ZERO);
         }
     }
-    true
+    Some(true)
 }
 
 /// Whether fingers moving by `delta` bring back what is stretched past `0..=end`. The notches of a
@@ -891,10 +901,10 @@ impl Viewer {
         let max = [w - self.viewport[0], h - self.viewport[1]];
         self.glide.bounces = !self.reduced_motion.get();
         let taken = follow(&mut self.glide, e, (self.offset, max, self.viewport), tx);
-        if !taken || !self.move_to(self.glide.offset(), tx) {
+        if taken != Some(true) || !self.move_to(self.glide.offset(), tx) {
             tx.live_only();
         }
-        taken
+        taken.is_some()
     }
 
     /// The same for the list in the side panel.
@@ -909,11 +919,11 @@ impl Viewer {
         self.side_glide.bounces = !self.reduced_motion.get();
         let place = (at.offset, at.max, at.viewport);
         let taken = follow(&mut self.side_glide, e, place, tx);
-        if taken {
+        if taken == Some(true) {
             tx.scroll_to_instant(key, 0.0, self.side_glide.offset()[1]);
         }
         tx.live_only();
-        taken
+        taken.is_some()
     }
 
     /// The list in the side panel scrolled or changed size.

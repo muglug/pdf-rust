@@ -1,8 +1,9 @@
 //! Scrolling with a trackpad the way macOS's own scroll views do it.
 //!
-//! Since macOS 27 a window hears of the fingers only, not of the coasting after them, which Rune
-//! leaves to the system. The laws here were fitted to recordings of PDFKit's view, the one in
-//! Preview: they follow its coasts to within 3% and its bounces to the half point it rounds to.
+//! The laws here were fitted to recordings of PDFKit's view, the one in Preview, on macOS 27. That
+//! view coasts by a law of its own, a good deal less far than the events that the system sends to
+//! other apps after the fingers left. Of those events only the first counts here: it doesn't come
+//! if the user has turned inertia off, and then nothing coasts.
 
 use std::sync::OnceLock;
 
@@ -24,7 +25,15 @@ const RESTED: f64 = 0.1;
 /// How far fingers move before it's clear which way they are going.
 const DECIDED: f64 = 2.0;
 
-/// Whether this system leaves coasting to the app.
+/// The system starts to coast this soon after the fingers left, in seconds, if it does. It was
+/// under 0.01 in recordings, and no fingers are back as fast.
+const PROMPT: f64 = 0.03;
+/// How long to wait for that by the clock of the frames, which may lag.
+const PATIENCE: f64 = 0.06;
+/// The system's coasting fades to moves this small, unless a finger stops it.
+const FADED: f32 = 2.0;
+
+/// Whether this system's own scroll views follow these laws. Rune has those of older ones.
 pub fn is_needed() -> bool {
     static NEEDED: OnceLock<bool> = OnceLock::new();
     *NEEDED.get_or_init(|| {
@@ -72,6 +81,12 @@ enum Motion {
     Still,
     /// Under the fingers.
     Held,
+    /// Let go, and to coast if the system says so.
+    Waiting {
+        from: f64,
+        speed: f64,
+        since: f64,
+    },
     Coasting {
         from: f64,
         speed: f64,
@@ -98,6 +113,9 @@ pub struct Glide {
     caught: bool,
     speed: f64,
     heard: f64,
+    lifted: f64,
+    /// The size of the latest move of the system's own coasting, while that lasts.
+    system: Option<f32>,
     /// Whether there are fingers on the trackpad.
     pub fingers: bool,
     /// Whether content may go past its ends.
@@ -118,6 +136,8 @@ impl Glide {
             caught: false,
             speed: 0.0,
             heard: 0.0,
+            lifted: f64::NEG_INFINITY,
+            system: None,
             fingers: false,
             bounces: true,
             shift: Live::new([0.0; 2]),
@@ -133,7 +153,7 @@ impl Glide {
     pub fn is_moving(&self) -> bool {
         matches!(
             self.motion,
-            Motion::Coasting { .. } | Motion::Springing { .. }
+            Motion::Waiting { .. } | Motion::Coasting { .. } | Motion::Springing { .. }
         )
     }
 
@@ -182,6 +202,7 @@ impl Glide {
         self.caught = self.past(0) != 0.0 || self.past(1) != 0.0;
         self.motion = Motion::Held;
         self.fingers = true;
+        self.system = None;
         self.axis = None;
         self.undecided = [0.0; 2];
         self.speed = 0.0;
@@ -251,6 +272,7 @@ impl Glide {
     /// The fingers leave. `now` is the time of the frame.
     pub fn lift(&mut self, time: f64, now: f64) {
         self.fingers = false;
+        self.lifted = time;
         if self.motion != Motion::Held {
             return;
         }
@@ -276,7 +298,7 @@ impl Glide {
         } else if speed == 0.0 {
             Motion::Still
         } else {
-            Motion::Coasting {
+            Motion::Waiting {
                 from,
                 speed,
                 since: now,
@@ -284,10 +306,56 @@ impl Glide {
         };
     }
 
+    /// Whether what begins now is the system's coasting, rather than another swipe.
+    pub fn is_prompt(&self, time: f64) -> bool {
+        !self.fingers && time - self.lifted <= PROMPT
+    }
+
+    /// The system begins to coast.
+    pub fn coast(&mut self) {
+        self.system = Some(0.0);
+        if let Motion::Waiting { from, speed, since } = self.motion {
+            self.motion = Motion::Coasting { from, speed, since };
+        }
+    }
+
+    /// Takes an event of the system's coasting. Returns whether it was one.
+    pub fn system_moves(&mut self, by: [f32; 2], ended: bool) -> bool {
+        let Some(last) = &mut self.system else {
+            return false;
+        };
+        let size = by[0].abs().max(by[1].abs());
+        if size > 0.0 {
+            *last = size;
+        }
+        if ended {
+            let stopped = *last > FADED;
+            self.system = None;
+            if stopped && matches!(self.motion, Motion::Coasting { .. }) {
+                self.motion = Motion::Still;
+            }
+        }
+        true
+    }
+
     /// Moves on to the time of a frame.
     pub fn step(&mut self, now: f64) {
         let axis = self.axis.unwrap_or(1);
         let max = self.max[axis];
+        if let Motion::Waiting { since, .. } = self.motion
+            && now - since > PATIENCE
+        {
+            let past = self.past(axis);
+            self.motion = if past == 0.0 {
+                Motion::Still
+            } else {
+                Motion::Springing {
+                    from: past,
+                    speed: 0.0,
+                    since: now,
+                }
+            };
+        }
         if let Motion::Coasting { from, speed, since } = self.motion {
             let t = (now - since).max(0.0);
             let (far, left) = coast(speed, t);
@@ -400,6 +468,7 @@ mod tests {
         let time = drag(&mut g, -10.0, 20, 0.0);
         assert!((g.at[1] - 3200.0).abs() < 1e-6);
         g.lift(time, time);
+        g.coast();
         let mut last = g.at[1];
         let mut now = time;
         while g.is_moving() {
@@ -422,11 +491,51 @@ mod tests {
     }
 
     #[test]
+    fn nothing_coasts_unless_the_system_does() {
+        let mut g = glide(3000.0);
+        let time = drag(&mut g, -10.0, 20, 0.0);
+        g.lift(time, time);
+        g.step(time + 0.01);
+        g.step(time + 0.1);
+        assert!(!g.is_active());
+        assert!((g.at[1] - 3200.0).abs() < 1e-6);
+        assert!(!g.is_prompt(time + 0.1));
+
+        // Flung back from a stretch, it still returns.
+        let mut g = glide(0.0);
+        let time = drag(&mut g, 10.0, 4, 0.0);
+        let time = drag(&mut g, -10.0, 3, time);
+        g.lift(time, time);
+        for i in 1..200 {
+            g.step(time + f64::from(i) * FRAME);
+        }
+        assert_eq!(g.at[1], 0.0);
+        assert!(!g.is_active());
+    }
+
+    #[test]
+    fn a_finger_stops_a_coast() {
+        for (last, stops) in [(-20.0, true), (-1.0, false)] {
+            let mut g = glide(3000.0);
+            let time = drag(&mut g, -10.0, 20, 0.0);
+            g.lift(time, time);
+            assert!(g.is_prompt(time + 0.008));
+            g.coast();
+            g.step(time + 0.1);
+            assert!(g.system_moves([0.0, last], false));
+            assert!(g.system_moves([0.0, 0.0], true));
+            assert_eq!(!g.is_active(), stops);
+            assert!(!g.system_moves([0.0, last], false));
+        }
+    }
+
+    #[test]
     fn a_coast_bounces_off_the_edge_the_same_at_any_frame_rate() {
         let furthest = |rate: f64| {
             let mut g = glide(300.0);
             let time = drag(&mut g, 30.0, 6, 0.0);
             g.lift(time, time);
+            g.coast();
             let (mut now, mut top) = (time, 0.0_f64);
             while g.is_moving() {
                 now += 1.0 / rate;

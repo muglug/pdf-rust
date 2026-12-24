@@ -49,7 +49,7 @@ fn viewer() -> App<Viewer> {
         });
     // Rune leaves the bounce at the ends of a scroll area off on macOS, where every browser and
     // so pdf.js has it. Elsewhere its defaults already follow the platform. From macOS 27 on,
-    // `glide` takes over from it.
+    // `glide` does it instead, as Preview does there.
     if cfg!(target_os = "macos") {
         app = app.trackpad_momentum(true);
     }

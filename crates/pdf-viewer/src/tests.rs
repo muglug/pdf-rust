@@ -212,6 +212,34 @@ impl Window {
         }
     }
 
+    /// A swipe, and what macOS sends after it if inertia is on: moves that fade by themselves, or
+    /// that a finger stops.
+    fn fling(&mut self, at: (f32, f32), by: (f32, f32), stopped: bool) {
+        self.swipe(at, by, false);
+        let mut send = |by: (f32, f32), phase| {
+            let event = WheelEvent::new(by.0, by.1).at(at.0, at.1);
+            self.rt.wheel_event(event.phase(phase).precise(true));
+        };
+        send((0.0, 0.0), GesturePhase::Ended);
+        send(by, GesturePhase::Began);
+        self.frames(1);
+        let fade: &[f32] = if stopped {
+            &[1.0, 0.9]
+        } else {
+            &[1.0, 0.5, 0.01]
+        };
+        for k in fade {
+            let event = WheelEvent::new(by.0 * k, by.1 * k).at(at.0, at.1);
+            self.rt
+                .wheel_event(event.phase(GesturePhase::Moved).precise(true));
+            self.frames(1);
+        }
+        let event = WheelEvent::new(0.0, 0.0).at(at.0, at.1);
+        self.rt
+            .wheel_event(event.phase(GesturePhase::Ended).precise(true));
+        self.frames(1);
+    }
+
     fn doc(&self) -> &Open {
         self.rt.state.doc.as_ref().unwrap()
     }
@@ -1227,7 +1255,7 @@ fn scrolling_goes_on_during_a_bounce() {
     assert_eq!(w.rt.state.thumbs_scroll[0], 180.0);
 }
 
-/// A document scrolled by our own `glide`, as on macOS 27.
+/// A document scrolled by our own `glide`, as on macOS 27 and later.
 fn gliding(name: &str) -> Window {
     let mut w = Window::open(name);
     w.rt.state.glides = true;
@@ -1240,7 +1268,7 @@ const OVER_PANEL: (f32, f32) = (80.0, 400.0);
 #[test]
 fn pages_coast_after_a_swipe() {
     let mut w = gliding("tracemonkey.pdf");
-    w.swipe(OVER_PAGES, (0.0, -20.0), true);
+    w.fling(OVER_PAGES, (0.0, -20.0), false);
     // Swiped 200, and going on by itself.
     let lifted = w.rt.state.offset[1];
     assert!(lifted >= 200.0, "{lifted}");
@@ -1256,13 +1284,13 @@ fn pages_coast_after_a_swipe() {
     assert_eq!(w.rt.state.offset[1], end);
 
     // Fingers put down stop it, and so does a key.
-    w.swipe(OVER_PAGES, (0.0, -20.0), true);
+    w.fling(OVER_PAGES, (0.0, -20.0), false);
     w.frames(5);
     w.swipe(OVER_PAGES, (0.0, 0.0), true);
     let held = w.rt.state.offset;
     w.frames(30);
     assert_eq!(w.rt.state.offset, held);
-    w.swipe(OVER_PAGES, (0.0, -20.0), true);
+    w.fling(OVER_PAGES, (0.0, -20.0), false);
     w.frames(5);
     w.key(Key::Home, Mods::default());
     w.frames(30);
@@ -1272,8 +1300,8 @@ fn pages_coast_after_a_swipe() {
 #[test]
 fn a_long_coast_brings_the_pages_along() {
     let mut w = gliding("freeculture.pdf");
-    w.swipe(OVER_PAGES, (0.0, -200.0), true);
-    let page = w.rt.state.current();
+    w.fling(OVER_PAGES, (0.0, -200.0), false);
+    let y = w.rt.state.offset[1];
     while w.rt.state.glide.is_moving() {
         w.frames(1);
         let s = &w.rt.state;
@@ -1283,7 +1311,8 @@ fn a_long_coast_brings_the_pages_along() {
             assert!(open.mounted.contains(&page), "{page}");
         }
     }
-    assert!(w.rt.state.current() > page + 2);
+    let far = w.rt.state.offset[1] - y;
+    assert!(far > 2000.0, "{far}");
     assert_eq!(
         w.rt.state.page_input.text,
         w.rt.state.page_label(w.rt.state.current())
@@ -1335,7 +1364,7 @@ fn pages_stretch_and_spring_back() {
 #[test]
 fn a_zoom_ends_a_coast() {
     let mut w = gliding("tracemonkey.pdf");
-    w.swipe(OVER_PAGES, (0.0, -40.0), true);
+    w.fling(OVER_PAGES, (0.0, -40.0), false);
     w.frames(5);
     assert!(w.rt.state.glide.is_moving());
     w.command('=');
@@ -1348,7 +1377,7 @@ fn the_side_panel_coasts_and_stretches() {
     w.key(Key::Function(4), Mods::default());
     w.frames(30);
     let pages = w.rt.state.offset;
-    w.swipe(OVER_PANEL, (0.0, -20.0), true);
+    w.fling(OVER_PANEL, (0.0, -20.0), false);
     let lifted = w.rt.state.thumbs_scroll[0];
     w.frames(120);
     let end = w.rt.state.thumbs_scroll[0];
@@ -1366,7 +1395,7 @@ fn the_side_panel_coasts_and_stretches() {
 fn a_mouse_takes_over_from_a_coast() {
     let mut w = gliding("tracemonkey.pdf");
     let turn = WheelEvent::new(0.0, -100.0).at(OVER_PAGES.0, OVER_PAGES.1);
-    w.swipe(OVER_PAGES, (0.0, -40.0), true);
+    w.fling(OVER_PAGES, (0.0, -40.0), false);
     w.frames(5);
     let y = w.rt.state.offset[1];
     for _ in 0..3 {
@@ -1404,4 +1433,61 @@ fn a_swipe_goes_on_after_a_key() {
         w.frames(1);
     }
     assert_eq!(w.rt.state.offset[1], 200.0);
+}
+
+#[test]
+fn a_swipe_stops_dead_without_inertia() {
+    let mut w = gliding("tracemonkey.pdf");
+    w.swipe(OVER_PAGES, (0.0, -20.0), true);
+    w.frames(60);
+    assert_eq!(w.rt.state.offset[1], 200.0);
+    assert!(!w.rt.state.glide.is_active());
+}
+
+#[test]
+fn a_finger_put_down_stops_a_coast() {
+    let mut w = gliding("tracemonkey.pdf");
+    w.fling(OVER_PAGES, (0.0, -20.0), true);
+    let y = w.rt.state.offset[1];
+    assert!(y > 200.0);
+    w.frames(60);
+    assert_eq!(w.rt.state.offset[1], y);
+}
+
+#[test]
+fn the_system_does_not_scroll_on_after_a_key() {
+    let mut w = gliding("tracemonkey.pdf");
+    w.swipe(OVER_PAGES, (0.0, -20.0), false);
+    let send = |w: &mut Window, by, phase| {
+        let event = WheelEvent::new(0.0, by).at(OVER_PAGES.0, OVER_PAGES.1);
+        w.rt.wheel_event(event.phase(phase).precise(true));
+    };
+    send(&mut w, 0.0, GesturePhase::Ended);
+    send(&mut w, -20.0, GesturePhase::Began);
+    w.frames(3);
+    w.key(Key::Home, Mods::default());
+    for _ in 0..10 {
+        send(&mut w, -20.0, GesturePhase::Moved);
+        w.frames(1);
+    }
+    send(&mut w, 0.0, GesturePhase::Ended);
+    w.frames(30);
+    assert_eq!(w.rt.state.offset[1], 0.0);
+}
+
+#[test]
+fn the_systems_coasting_does_not_hold_a_bounce() {
+    let mut w = gliding("tracemonkey.pdf");
+    w.swipe(OVER_PAGES, (0.0, 40.0), false);
+    let send = |w: &mut Window, by, phase| {
+        let event = WheelEvent::new(0.0, by).at(OVER_PAGES.0, OVER_PAGES.1);
+        w.rt.wheel_event(event.phase(phase).precise(true));
+    };
+    send(&mut w, 0.0, GesturePhase::Ended);
+    send(&mut w, 40.0, GesturePhase::Began);
+    for _ in 0..50 {
+        send(&mut w, 40.0, GesturePhase::Moved);
+        w.frames(1);
+    }
+    assert_eq!(w.rt.state.glide.shift.get(), [0.0, 0.0]);
 }
