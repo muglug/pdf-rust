@@ -76,7 +76,7 @@ fn rotation(page: &Dict<'_>) -> i32 {
     inherited(page, |d| d.get::<i32>("Rotate")).unwrap_or(0)
 }
 
-fn inherited<'a, T>(dict: &Dict<'a>, get: impl Fn(&Dict<'a>) -> Option<T>) -> Option<T> {
+pub(crate) fn inherited<'a, T>(dict: &Dict<'a>, get: impl Fn(&Dict<'a>) -> Option<T>) -> Option<T> {
     let mut dict = dict.clone();
     for _ in 0..16 {
         if let Some(value) = get(&dict) {
@@ -346,11 +346,11 @@ fn ellipse(r: &PdfRect) -> String {
     )
 }
 
-const MULTILINE: u32 = 1 << 12;
-const PASSWORD: u32 = 1 << 13;
-const RADIO: u32 = 1 << 15;
-const PUSH_BUTTON: u32 = 1 << 16;
-const COMBO: u32 = 1 << 17;
+pub(crate) const MULTILINE: u32 = 1 << 12;
+pub(crate) const PASSWORD: u32 = 1 << 13;
+pub(crate) const RADIO: u32 = 1 << 15;
+pub(crate) const PUSH_BUTTON: u32 = 1 << 16;
+pub(crate) const COMBO: u32 = 1 << 17;
 const COMB: u32 = 1 << 24;
 
 fn field(doc: &Document, annot: &Dict<'_>, rect: &PdfRect, out: &mut Content) {
@@ -447,7 +447,7 @@ fn field(doc: &Document, annot: &Dict<'_>, rect: &PdfRect, out: &mut Content) {
 }
 
 /// A choice field's options as (stored value, label).
-fn choices(annot: &Dict<'_>) -> Vec<(String, String)> {
+pub(crate) fn choices(annot: &Dict<'_>) -> Vec<(String, String)> {
     let Some(options) = inherited(annot, |d| d.get::<Array<'_>>("Opt")) else {
         return Vec::new();
     };

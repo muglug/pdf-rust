@@ -31,7 +31,18 @@ fn password(prompt: &PasswordPrompt, k: &Kit) -> Dialog {
                 .w_full()
                 .px(16.0)
                 .gap(8.0)
-                .child(text(message).font(k.ty.ui).color(k.c.text_muted).wrap())
+                .child(
+                    text(message)
+                        .key("password-message")
+                        .role(if prompt.wrong { "alert" } else { "text" })
+                        .font(k.ty.ui)
+                        .color(if prompt.wrong {
+                            k.c.danger.fg
+                        } else {
+                            k.c.text_muted
+                        })
+                        .wrap(),
+                )
                 .child(
                     TextInput::new(&prompt.edit)
                         .label("Password")

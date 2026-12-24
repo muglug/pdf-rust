@@ -4,14 +4,15 @@ use hayro::hayro_syntax::object::{Dict, Stream, String as PdfString};
 
 use crate::dest::file_name;
 use crate::document::Document;
-use crate::{strings, tree};
+use crate::{encryption, strings, tree};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Attachment {
     /// The file name with any directories removed, safe to offer in a save dialog.
     pub name: String,
     pub description: String,
-    pub data: Vec<u8>,
+    /// `None` when it can't be decrypted, or not without a password.
+    pub data: Option<Vec<u8>>,
 }
 
 pub(crate) fn read(doc: &Document) -> Vec<Attachment> {
@@ -23,6 +24,8 @@ pub(crate) fn read(doc: &Document) -> Vec<Attachment> {
     else {
         return out;
     };
+    // The parser decrypts attachments as it does other streams, unless they name a filter.
+    let own_filter = encryption::attachments_have_own_filter(doc);
     tree::walk_names(&root, |key, value| {
         let Some(spec) = value.cast::<Dict<'_>>() else {
             return;
@@ -32,9 +35,14 @@ pub(crate) fn read(doc: &Document) -> Vec<Attachment> {
                 .iter()
                 .find_map(|k| ef.get::<Stream<'_>>(k))
         });
-        let Some(data) = stream.and_then(|s| s.decoded().ok().map(|d| d.into_owned())) else {
+        let Some(stream) = stream else {
             return;
         };
+        let readable =
+            !doc.attachments_locked() && (!own_filter || encryption::names_filter(stream.dict()));
+        let data = readable
+            .then(|| stream.decoded().ok().map(|d| d.into_owned()))
+            .flatten();
         let name = file_name(&spec).unwrap_or_else(|| strings::decode(key.as_bytes()));
         out.push(Attachment {
             name: base_name(&name),

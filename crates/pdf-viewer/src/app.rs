@@ -1,5 +1,6 @@
 //! The viewer's state and what the user can do to it.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,16 +11,19 @@ use pdf_core::{
     Action, Attachment, DestKind, Destination, Document, InitialView, Layer, NamedAction,
     OpenError, OutlineItem, PageLayout, Rect, Region, Rotation, SidebarMode,
 };
-use rune::{FileDialogOptions, Pixels, PositionedText, ScrollPos, TextEdit, Tx, Waker};
+use rune::{FileDialogOptions, LiveRegion, Pixels, PositionedText, ScrollPos, TextEdit, Tx, Waker};
 
+use crate::access;
 use crate::find::{Find, Found};
 use crate::layout::{
     CSS_UNITS, Layout, MAX_ZOOM, MIN_ZOOM, Scroll, Spread, Zoom, overlap, step_zoom,
 };
-use crate::worker::{Contents, Job, Message, Pool, Shot};
+use crate::worker::{Contents, Job, Message, PageColors, Pool, Shot};
 
 /// Key of the element that scrolls the pages.
 pub const PAGES: &str = "pages";
+/// Key of what holds the pages, in which text can be selected from one to the next.
+pub const SHEET: &str = "sheet";
 pub const PAGE_INPUT: &str = "page-number";
 pub const FIND_INPUT: &str = "find-input";
 pub const PASSWORD_INPUT: &str = "password-input";
@@ -53,6 +57,16 @@ pub enum Popup {
     Properties,
 }
 
+/// The colours to draw pages in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColorChoice {
+    /// Their own, or those of the system's contrast theme if it has one on.
+    Automatic,
+    BlackOnWhite,
+    WhiteOnBlack,
+    YellowOnBlack,
+}
+
 pub struct Viewer {
     pub waker: Option<Waker>,
     pool: Pool,
@@ -75,6 +89,12 @@ pub struct Viewer {
     pub scroll: Scroll,
     pub spread: Spread,
     pub hand_tool: bool,
+    /// Moving through the text with the keyboard.
+    pub caret: bool,
+    pub page_colors: ColorChoice,
+    /// The colours of the system's contrast theme, as the last frame found them.
+    pub system_colors: Cell<Option<PageColors>>,
+    applied_colors: Option<PageColors>,
     /// What to go back to when leaving presentation mode.
     pub presenting: Option<(Zoom, Scroll, Spread, usize)>,
     pub page_input: TextEdit,
@@ -91,11 +111,21 @@ pub struct Viewer {
 }
 
 pub struct PasswordPrompt {
+    /// The file the password is for.
     pub name: String,
-    pub bytes: Arc<Vec<u8>>,
-    pub path: Option<PathBuf>,
+    pub purpose: Purpose,
     pub edit: TextEdit,
     pub wrong: bool,
+}
+
+/// What to do once the password is known.
+pub enum Purpose {
+    Open {
+        bytes: Arc<Vec<u8>>,
+        path: Option<PathBuf>,
+    },
+    /// Save an attachment, by its index. The document itself is open already.
+    Attachment(usize),
 }
 
 /// A document and everything worked out about it so far.
@@ -103,10 +133,14 @@ pub struct Open {
     pub doc: Document,
     pub name: String,
     pub labels: Option<Vec<String>>,
+    /// The language it's in, for screen readers to pronounce it right.
+    pub lang: Option<String>,
     pub outline: Vec<OutlineItem>,
     /// Outline items whose open state the user flipped, by their path of indices.
     pub toggled: HashSet<Vec<usize>>,
     pub attachments: Vec<Attachment>,
+    /// The attachments need a password that hasn't been given yet.
+    pub locked: bool,
     pub layers: Vec<Layer>,
     pub shown_layers: HashSet<(u32, i32)>,
 
@@ -133,6 +167,7 @@ pub struct Open {
 
 pub struct Page {
     pub contents: Box<Contents>,
+    pub access: Box<access::Page>,
     /// The selectable text, for the page upright.
     pub layer: PositionedText,
 }
@@ -172,6 +207,10 @@ impl Viewer {
             scroll: Scroll::Vertical,
             spread: Spread::None,
             hand_tool: false,
+            caret: false,
+            page_colors: ColorChoice::Automatic,
+            system_colors: Cell::new(None),
+            applied_colors: None,
             presenting: None,
             page_input: TextEdit::new("1"),
             find: Find::default(),
@@ -222,18 +261,42 @@ impl Viewer {
     }
 
     pub fn submit_password(&mut self) {
-        let Some(prompt) = &self.password else { return };
-        let (name, bytes) = (prompt.name.clone(), prompt.bytes.clone());
+        let Some(prompt) = &mut self.password else {
+            return;
+        };
+        let name = prompt.name.clone();
         let password = prompt.edit.text.to_string();
-        self.pending_path = prompt.path.clone();
-        self.begin_opening();
-        self.pool
-            .open(self.ticket, name, Some(password), move || Ok(bytes));
+        match &mut prompt.purpose {
+            Purpose::Open { bytes, path } => {
+                let bytes = bytes.clone();
+                self.pending_path = path.take();
+                self.begin_opening();
+                self.pool
+                    .open(self.ticket, name, Some(password), move || Ok(bytes));
+            }
+            Purpose::Attachment(index) => {
+                let index = *index;
+                if let Some(open) = &self.doc {
+                    self.pool
+                        .unlock(self.ticket, open.doc.clone(), index, password);
+                }
+            }
+        }
     }
 
     pub fn cancel_password(&mut self) {
         self.password = None;
         self.opening = false;
+    }
+
+    fn ask_for_password(&mut self, name: String, purpose: Purpose, tx: &mut Tx) {
+        self.password = Some(PasswordPrompt {
+            wrong: self.password.is_some(),
+            name,
+            purpose,
+            edit: TextEdit::new(""),
+        });
+        tx.focus(PASSWORD_INPUT, false);
     }
 
     fn opened(&mut self, doc: Document, name: String, tx: &mut Tx) {
@@ -263,8 +326,10 @@ impl Viewer {
         self.pool.set_document(self.ticket, Some(doc.clone()));
         self.doc = Some(Open {
             labels: doc.labels(),
+            lang: doc.language(),
             outline: doc.outline(),
             attachments: doc.attachments(),
+            locked: doc.attachments_locked(),
             layers,
             shown_layers,
             name,
@@ -333,16 +398,46 @@ impl Viewer {
     }
 
     pub fn save_attachment(&mut self, index: usize, tx: &mut Tx) {
-        let Some(file) = self.doc.as_ref().and_then(|d| d.attachments.get(index)) else {
+        let Some(open) = &self.doc else { return };
+        let Some(file) = open.attachments.get(index) else {
             return;
         };
-        let data = file.data.clone();
-        save(tx, file.name.clone(), move || data);
+        let name = file.name.clone();
+        match file.data.clone() {
+            Some(data) => save(tx, name, move || data),
+            None if open.locked => self.ask_for_password(name, Purpose::Attachment(index), tx),
+            None => self.notice = Some(format!("Can’t decrypt {name}.")),
+        }
+    }
+
+    fn unlocked(&mut self, index: usize, result: Result<Vec<Attachment>, OpenError>, tx: &mut Tx) {
+        // Nobody is waiting any more if the prompt was cancelled.
+        let Some(prompt) = &self.password else { return };
+        let (Purpose::Attachment(_), name) = (&prompt.purpose, prompt.name.clone()) else {
+            return;
+        };
+        match result {
+            Ok(attachments) => {
+                self.password = None;
+                if let Some(open) = &mut self.doc {
+                    open.attachments = attachments;
+                    open.locked = false;
+                }
+                self.save_attachment(index, tx);
+            }
+            Err(OpenError::PasswordNeeded | OpenError::WrongPassword) => {
+                self.ask_for_password(name, Purpose::Attachment(index), tx);
+            }
+            Err(e) => {
+                self.password = None;
+                self.notice = Some(format!("Can’t open {name}: {e}."));
+            }
+        }
     }
 
     pub fn print(&mut self) {
         let Some(open) = &self.doc else { return };
-        let job = rune::print::PrintJob::pdf(open.doc.bytes().to_vec()).job_name(open.name.clone());
+        let job = rune::print::PrintJob::pdf(open.doc.printable()).job_name(open.name.clone());
         if let Err(e) = job.print() {
             self.notice = Some(format!("Can’t print: {e}"));
         }
@@ -530,6 +625,7 @@ impl Viewer {
             scale: scale * CSS_UNITS,
             rotation: self.rotation,
             region: None,
+            colors: self.colors(),
         }
     }
 
@@ -550,6 +646,7 @@ impl Viewer {
         if let Some(have) = self.doc.as_ref()?.details.get(&page)
             && have.shot.scale == full * CSS_UNITS
             && have.shot.rotation == self.rotation
+            && have.shot.colors == self.colors()
             && let Some(r) = have.shot.region
         {
             // Good until the view leaves it.
@@ -578,6 +675,7 @@ impl Viewer {
                 width,
                 height,
             }),
+            colors: self.colors(),
         })
     }
 
@@ -589,6 +687,7 @@ impl Viewer {
             scale,
             rotation: self.rotation,
             region: None,
+            colors: self.colors(),
         }
     }
 
@@ -670,6 +769,10 @@ impl Viewer {
         while let Ok(message) = self.inbox.try_recv() {
             changed |= self.receive(message, tx);
         }
+        if self.applied_colors != self.colors() {
+            self.applied_colors = self.colors();
+            changed = true;
+        }
         if changed {
             self.refresh(tx);
         }
@@ -701,14 +804,8 @@ impl Viewer {
                 match result {
                     Ok(doc) => self.opened(doc, name, tx),
                     Err(OpenError::PasswordNeeded | OpenError::WrongPassword) => {
-                        self.password = Some(PasswordPrompt {
-                            wrong: self.password.is_some(),
-                            name,
-                            bytes,
-                            path: self.pending_path.take(),
-                            edit: TextEdit::new(""),
-                        });
-                        tx.focus(PASSWORD_INPUT, false);
+                        let path = self.pending_path.take();
+                        self.ask_for_password(name, Purpose::Open { bytes, path }, tx);
                     }
                     Err(e) => self.fail(&name, &e.to_string()),
                 }
@@ -733,12 +830,25 @@ impl Viewer {
                 ticket,
                 page,
                 contents,
+                access,
             } if ticket == self.ticket => {
                 let layer = self.text_layer(page, &contents);
                 if let Some(open) = &mut self.doc {
-                    open.pages.insert(page, Page { contents, layer });
+                    open.pages.insert(
+                        page,
+                        Page {
+                            contents,
+                            access,
+                            layer,
+                        },
+                    );
                 }
             }
+            Message::Unlocked {
+                ticket,
+                index,
+                result,
+            } if ticket == self.ticket => self.unlocked(index, result, tx),
             // For a document that has since been replaced.
             _ => return false,
         }
@@ -1065,6 +1175,34 @@ impl Viewer {
         self.lay_out();
         self.jump(Destination { page, kind: TOP }, tx);
         tx.instant();
+    }
+
+    pub fn colors(&self) -> Option<PageColors> {
+        let (black, white) = ([0; 3], [255; 3]);
+        let (text, background) = match self.page_colors {
+            ColorChoice::Automatic => return self.system_colors.get(),
+            ColorChoice::BlackOnWhite => (black, white),
+            ColorChoice::WhiteOnBlack => (white, black),
+            ColorChoice::YellowOnBlack => ([255, 255, 0], black),
+        };
+        Some(PageColors { text, background })
+    }
+
+    pub fn set_colors(&mut self, choice: ColorChoice) {
+        self.page_colors = choice;
+        self.applied_colors = self.colors();
+        self.request_work();
+    }
+
+    /// Turns caret browsing on or off: a text cursor on the pages that the arrow keys move.
+    pub fn toggle_caret(&mut self, tx: &mut Tx) {
+        self.caret = !self.caret;
+        if self.caret {
+            self.hand_tool = false;
+            tx.focus_when_shown(SHEET, true);
+        }
+        let state = if self.caret { "on" } else { "off" };
+        tx.announce(format!("Caret browsing {state}"), LiveRegion::Polite);
     }
 
     pub fn toggle_layer(&mut self, id: (u32, i32)) {

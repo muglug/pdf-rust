@@ -2,19 +2,24 @@
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
-use pdf_core::{Action, Rotation};
+use pdf_core::{Action, FieldKind, Rotation};
 use rune::{
-    Color, Cursor, Cx, Drag, El, Key, LiveRegion, Phase, Shortcut, Tx, col, el, oklcha,
-    positioned_text, row, text,
+    Color, Cursor, Cx, Drag, El, Key, LiveRegion, Phase, Shortcut, SystemContrast, TextStyle, Tx,
+    col, el, oklcha, positioned_text, row, text, text_input,
 };
 use rune_kit::{
     Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Select, TextInput,
 };
 
-use crate::app::{FIND_INPUT, Open, PAGE_INPUT, PAGES, Panel, Popup, THUMB_WIDTH, Viewer};
+use crate::access::{self, Control, Node, Role};
+use crate::app::{
+    ColorChoice, FIND_INPUT, Open, PAGE_INPUT, PAGES, Page, Panel, Popup, SHEET, THUMB_WIDTH,
+    Viewer,
+};
 use crate::find::Wrapped;
 use crate::icons;
 use crate::layout::{CSS_UNITS, Scroll, Spread, Zoom};
+use crate::worker::PageColors;
 use crate::{dialogs, sidebar};
 
 /// The highlight colours of pdf.js's `web/text_layer_builder.css`.
@@ -27,7 +32,17 @@ fn match_color(current: bool) -> Color {
 }
 
 pub fn view(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
-    let k = Kit::neutral(cx.system_dark());
+    let mut k = Kit::neutral(cx.system_dark());
+    if cx.system_increased_contrast() {
+        k = k.increased_contrast();
+    }
+    let contrast = cx.system_contrast();
+    if let Some(theme) = contrast {
+        force_colors(&mut k, &theme);
+    }
+    note_system_colors(s, contrast);
+    // Every control can be reached with Tab, as in a browser.
+    cx.web_focus();
     let mut layer = Vec::new();
     let mut root = col().w_full().h_full().fill(k.c.page);
     if s.presenting.is_some() {
@@ -65,6 +80,71 @@ pub fn view(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
     })
     .accepts_extensions(&["pdf"])
     .children(layer)
+}
+
+/// Paints the controls in the few colours of the system's contrast theme.
+fn force_colors(k: &mut Kit, theme: &SystemContrast) {
+    k.forced = Some(theme.highlight);
+    let c = &mut k.c;
+    for ground in [
+        &mut c.page,
+        &mut c.bg_base,
+        &mut c.bg_deep,
+        &mut c.layer_01,
+        &mut c.layer_02,
+        &mut c.layer_03,
+        &mut c.layer_04,
+        &mut c.surface_base,
+        &mut c.surface_float,
+        &mut c.bg_button_neutral,
+        &mut c.text_inverse,
+        &mut c.text_contrast,
+        &mut c.icon_contrast,
+    ] {
+        *ground = theme.window;
+    }
+    for ink in [
+        &mut c.text_base,
+        &mut c.text_muted,
+        &mut c.text_strong,
+        &mut c.text_weak,
+        &mut c.icon_base,
+        &mut c.icon_muted,
+        &mut c.border_muted,
+        &mut c.border_base,
+        &mut c.border_strong,
+        &mut c.bg_contrast,
+        &mut c.danger.fg,
+    ] {
+        *ink = theme.text;
+    }
+    (c.text_faint, c.icon_faint) = (theme.disabled, theme.disabled);
+    c.border_focus = theme.highlight;
+    c.text_accent = theme.link;
+}
+
+/// Pages follow the system's contrast theme. Drawing them is not for the view to start, so it
+/// leaves word and wakes the app.
+fn note_system_colors(s: &Viewer, theme: Option<SystemContrast>) {
+    let encode = |v: f32| {
+        let v = v.clamp(0.0, 1.0);
+        let v = if v <= 0.003_130_8 {
+            v * 12.92
+        } else {
+            1.055 * v.powf(1.0 / 2.4) - 0.055
+        };
+        (v * 255.0).round() as u8
+    };
+    let rgb = |c: Color| [c.r, c.g, c.b].map(encode);
+    let colors = theme.map(|t| PageColors {
+        text: rgb(t.text),
+        background: rgb(t.window),
+    });
+    if s.system_colors.replace(colors) != colors
+        && let Some(wake) = &s.waker
+    {
+        wake();
+    }
 }
 
 fn tool(icon: &'static rune::Icon, name: &str, shortcut: &str) -> IconButton {
@@ -278,6 +358,15 @@ fn tools_menu(s: &Viewer, k: &Kit, layer: &mut Vec<El>) -> El {
             })
     };
     let choice = |label: &str, on: bool, act: Act| item(label, act).radio(on);
+    let colors = |label: &str, to: ColorChoice| {
+        MenuItem::new(label)
+            .disabled(none)
+            .radio(s.page_colors == to)
+            .on_select(move |s: &mut Viewer| {
+                s.popup = None;
+                s.set_colors(to);
+            })
+    };
     let one_row = matches!(s.scroll, Scroll::Horizontal);
     Menu::new("tools")
         .label("Tools")
@@ -327,6 +416,16 @@ fn tools_menu(s: &Viewer, k: &Kit, layer: &mut Vec<El>) -> El {
             .shortcut(keys("s")),
         )
         .item(choice("Hand Tool", s.hand_tool, set_hand_tool).shortcut(keys("h")))
+        .item(
+            item("Caret Browsing", |s, tx| s.toggle_caret(tx))
+                .checked(s.caret)
+                .shortcut(keys("F7")),
+        )
+        .separator()
+        .item(colors("Original Page Colors", ColorChoice::Automatic))
+        .item(colors("Black on White Pages", ColorChoice::BlackOnWhite))
+        .item(colors("White on Black Pages", ColorChoice::WhiteOnBlack))
+        .item(colors("Yellow on Black Pages", ColorChoice::YellowOnBlack))
         .separator()
         .item(choice(
             "Page Scrolling",
@@ -391,6 +490,7 @@ fn keys(shortcut: &str) -> String {
 
 pub fn set_hand_tool(s: &mut Viewer, tx: &mut Tx) {
     s.hand_tool = true;
+    s.caret = false;
     tx.clear_text_selection();
 }
 
@@ -448,13 +548,19 @@ fn notice_bar(notice: &str, k: &Kit) -> El {
 fn pages(s: &Viewer, k: &Kit) -> El {
     let Some(open) = &s.doc else { return el() };
     let [w, h] = open.layout.size;
-    let mut sheet = el().key("sheet").size(w, h).selection_group(true);
+    let mut sheet = el()
+        .key(SHEET)
+        .size(w, h)
+        .selection_group(true)
+        .caret_browsing(s.caret && s.presenting.is_none())
+        .caret_on_pointer_focus()
+        .no_focus_ring();
     for &page in &open.mounted {
         if let Some(Some(rect)) = open.layout.pages.get(page) {
             sheet = sheet.child(page_view(s, open, page, *rect, k));
         }
     }
-    let area = el()
+    let mut area = el()
         .key(PAGES)
         .w_full()
         .h_full()
@@ -485,6 +591,9 @@ fn pages(s: &Viewer, k: &Kit) -> El {
             _ => tx.live_only(),
         })
         .child(sheet);
+    if let Some(lang) = open.lang.as_deref() {
+        area = area.lang(lang);
+    }
     if s.presenting.is_some() {
         area.on_press(|s: &mut Viewer, tx: &mut Tx| _ = s.turn_page(1, tx))
     } else if s.hand_tool {
@@ -506,12 +615,14 @@ fn pan(s: &mut Viewer, drag: &mut Drag, tx: &mut Tx) {
 }
 
 fn page_view(s: &Viewer, open: &Open, page: usize, [x, y, w, h]: [f32; 4], k: &Kit) -> El {
-    let white = Color::srgb_u8(255, 255, 255);
+    let paper = srgb(s.colors().map_or([255; 3], |c| c.background));
     let mut out = el()
         .key(format!("page-{page}"))
         .absolute(x, y)
         .size(w, h)
-        .fill(white)
+        .role("region")
+        .label(format!("Page {}", s.page_label(page)))
+        .fill(paper)
         .shadow(1.0, 6.0, k.c.black.alpha(0.25));
     if let Some(drawn) = open
         .drawn
@@ -520,6 +631,7 @@ fn page_view(s: &Viewer, open: &Open, page: usize, [x, y, w, h]: [f32; 4], k: &K
     {
         out = out.child(
             el().key("image")
+                .a11y_hidden()
                 .absolute(0.0, 0.0)
                 .size(w, h)
                 .pixels(&drawn.pixels),
@@ -534,6 +646,7 @@ fn page_view(s: &Viewer, open: &Open, page: usize, [x, y, w, h]: [f32; 4], k: &K
         let d = detail.shot.scale / px;
         out = out.child(
             el().key("detail")
+                .a11y_hidden()
                 .absolute(r.x as f32 / d, r.y as f32 / d)
                 .size(f32::from(r.width) / d, f32::from(r.height) / d)
                 .pixels(&detail.pixels),
@@ -551,13 +664,28 @@ fn page_view(s: &Viewer, open: &Open, page: usize, [x, y, w, h]: [f32; 4], k: &K
         }
     }
     for (rect, current) in s.match_rects(page) {
-        out = out.child(mark(rect, match_color(current)));
+        let mut mark = mark(rect, match_color(current));
+        if let Some(colors) = s.colors() {
+            // A tint may not show on these.
+            mark = mark.border(if current { 3.0 } else { 1.0 }, srgb(colors.text));
+        }
+        out = out.child(mark);
     }
-    if !s.hand_tool && s.presenting.is_none() && !content.contents.text.is_empty() {
+    // A document that says how it's structured is read by that, except with the caret, which
+    // needs the text as it is.
+    let structured = content.access.tagged && !s.caret;
+    let selectable = !s.hand_tool && s.presenting.is_none();
+    if selectable && !content.contents.text.is_empty() {
         // Turned as a whole, so that dragging still follows the direction of the text.
         let (tw, th) = s.rotation.size((w, h));
+        let layer = positioned_text(&content.layer);
+        let layer = if structured {
+            layer.a11y_hidden()
+        } else {
+            layer
+        };
         out = out.child(
-            positioned_text(&content.layer)
+            layer
                 .key(format!("text-{page}"))
                 .absolute((w - tw) / 2.0, (h - th) / 2.0)
                 .size(tw, th)
@@ -567,44 +695,185 @@ fn page_view(s: &Viewer, open: &Open, page: usize, [x, y, w, h]: [f32; 4], k: &K
                     Rotation::Half => PI,
                     Rotation::ThreeQuarter => -FRAC_PI_2,
                 })
-                .selection_color(selection_color()),
+                .selection_color(selection_color())
+                // Dark mode would make it white, but not the page.
+                .caret_color(srgb(s.colors().map_or([0; 3], |c| c.text))),
         );
     }
-    for (i, note) in content.contents.notes.iter().enumerate() {
-        let [x, y, w, h] = note.rect.map(|v| v as f32);
-        let [x, y, w, h] = s.on_page(page, pdf_core::Rect::new(x, y, w, h));
-        let help = if note.author.is_empty() {
-            note.text.clone()
-        } else {
-            format!("{}: {}", note.author, note.text)
-        };
-        out = out.child(
-            el().key(format!("note-{i}"))
-                .absolute(x, y)
-                .size(w, h)
-                .role("note")
-                .help(help),
-        );
+    let reading = Reading { s, page, content };
+    if structured || !content.access.tagged {
+        for (i, node) in content.access.nodes.iter().enumerate() {
+            out = out.child(reading.element(node, i, [0.0; 2]));
+        }
     }
-    for (i, link) in content.contents.links.iter().enumerate() {
-        for (j, rect) in link.rects.iter().enumerate() {
-            let [x, y, w, h] = s.on_page(page, *rect);
-            let action = link.action.clone();
-            let name = describe(s, &link.action);
+    if !selectable && !structured {
+        // The text layer isn't there to be read.
+        let all = 0..content.contents.text.rects().len();
+        let words = content.contents.text.prose(&[all]);
+        if !words.is_empty() {
             out = out.child(
-                el().key(format!("link-{i}-{j}"))
-                    .absolute(x, y)
+                el().key("words")
+                    .absolute(0.0, 0.0)
                     .size(w, h)
-                    .role("link")
-                    .label(name.clone())
-                    .help(name)
-                    .cursor(Cursor::Pointer)
-                    .hover(Color::srgba_u8(255, 255, 0, 50))
-                    .on_press(move |s: &mut Viewer, tx: &mut Tx| s.follow(&action, tx)),
+                    .role("text")
+                    .a11y_value(words),
             );
         }
     }
+    for (i, note) in content.contents.notes.iter().enumerate() {
+        let read_already = structured && content.access.notes[i];
+        let [x, y, w, h] = note.rect.map(|v| v as f32);
+        let [x, y, w, h] = s.on_page(page, pdf_core::Rect::new(x, y, w, h));
+        let note = el()
+            .key(format!("note-{i}"))
+            .absolute(x, y)
+            .size(w, h)
+            .role("note")
+            .help(access::note_text(note));
+        out = out.child(if read_already {
+            note.a11y_hidden()
+        } else {
+            note
+        });
+    }
+    for (i, link) in content.contents.links.iter().enumerate() {
+        // The structure has the first part of a link it knows.
+        let have = usize::from(structured && content.access.links[i]);
+        for j in have..link.rects.len() {
+            out = out.children(reading.link(i, j, [0.0; 2]));
+        }
+    }
     out
+}
+
+fn srgb([r, g, b]: [u8; 3]) -> Color {
+    Color::srgb_u8(r, g, b)
+}
+
+/// Puts what [`access`] found on a page into the window.
+struct Reading<'a> {
+    s: &'a Viewer,
+    page: usize,
+    content: &'a Page,
+}
+
+impl Reading<'_> {
+    /// `origin` is where on the page the element it goes in begins.
+    fn element(&self, node: &Node, index: usize, origin: [f32; 2]) -> El {
+        let [x, y, w, h] = self.s.on_page(self.page, node.rect);
+        let place = |e: El| {
+            let e = e.absolute(x - origin[0], y - origin[1]).size(w, h);
+            if node.rect.is_empty() {
+                e.a11y_omit_bounds()
+            } else {
+                e
+            }
+        };
+        let plain = |role: &'static str| place(el().role(role));
+        let mut out = match &node.role {
+            Role::Text => plain("text").a11y_value(node.label.clone()),
+            Role::Paragraph => plain("paragraph"),
+            Role::Heading(level) => plain("heading").level(*level),
+            Role::List => plain("list"),
+            Role::ListItem => plain("listitem"),
+            Role::Table { rows, columns } => plain("table").row_count(*rows).column_count(*columns),
+            Role::Row => plain("row").row_index(node.row),
+            Role::Cell => plain("cell"),
+            Role::ColumnHeader => plain("columnheader"),
+            Role::RowHeader => plain("rowheader"),
+            Role::Image => plain("image"),
+            Role::Figure => plain("figure"),
+            Role::Quote => plain("blockquote"),
+            Role::Code => plain("code"),
+            Role::Note => plain("note"),
+            Role::Link(link) => match self.link(*link, 0, origin) {
+                Some(link) => link,
+                None => plain("text").a11y_value(node.label.clone()),
+            },
+            Role::Field(control) => place(field(control)),
+        };
+        if node.column > 0 {
+            out = out
+                .row_index(node.row)
+                .column_index(node.column)
+                .row_span(node.row_span)
+                .column_span(node.column_span);
+        }
+        if !matches!(node.role, Role::Text) && !node.label.is_empty() {
+            out = out.label(node.label.clone());
+        }
+        if !node.description.is_empty() {
+            out = out.description(node.description.clone());
+        }
+        if let Some(lang) = &node.lang {
+            out = out.lang(lang);
+        }
+        let key = match node.role {
+            Role::Link(i) => format!("link-{i}-0"),
+            _ => format!("part-{index}"),
+        };
+        let children = node.children.iter().enumerate();
+        out.key(key)
+            .children(children.map(|(i, child)| self.element(child, i, [x, y])))
+    }
+
+    /// One of the rectangles of a link. Only the first is a link to screen readers and for Tab.
+    fn link(&self, link: usize, part: usize, origin: [f32; 2]) -> Option<El> {
+        let link_ = self.content.contents.links.get(link)?;
+        let [x, y, w, h] = self.s.on_page(self.page, *link_.rects.get(part)?);
+        let action = link_.action.clone();
+        let name = describe(self.s, &action);
+        let out = el()
+            .key(format!("link-{link}-{part}"))
+            .absolute(x - origin[0], y - origin[1])
+            .size(w, h)
+            .role("link")
+            .label(name.clone())
+            .help(name)
+            .cursor(Cursor::Pointer)
+            .hover(Color::srgba_u8(255, 255, 0, 50))
+            .press_on_return()
+            .on_press(move |s: &mut Viewer, tx: &mut Tx| s.follow(&action, tx));
+        Some(if part == 0 {
+            out
+        } else {
+            out.focusable(false).a11y_hidden()
+        })
+    }
+}
+
+/// A form field as a control that can be read but not used. The page's image shows it already.
+fn field(control: &Control) -> El {
+    let button = |role: &'static str| el().role(role);
+    let out = match control.kind {
+        FieldKind::Text { password: true, .. } => {
+            return el().role("group").description("Password field");
+        }
+        FieldKind::Text { multiline, .. } => {
+            let input =
+                text_input(&control.value, TextStyle::new(1.0, 400.0)).color(Color::TRANSPARENT);
+            if multiline {
+                input
+            } else {
+                input.single_line()
+            }
+        }
+        FieldKind::CheckBox { on } => button("checkbox").checked(on),
+        FieldKind::Radio { on } => button("radio").checked(on),
+        FieldKind::ComboBox => button("combobox").a11y_value(control.value.text.clone()),
+        FieldKind::ListBox => button("listbox").a11y_value(control.value.text.clone()),
+        FieldKind::Button => return button("button").aria_disabled(true),
+        FieldKind::Signature { .. } => {
+            return el()
+                .role("group")
+                .role_description("signature")
+                .description(control.value.text.clone());
+        }
+    };
+    out.read_only(true)
+        .required(control.required)
+        .focusable(true)
+        .keyboard_focus_only()
 }
 
 fn selection_color() -> Color {
@@ -791,6 +1060,7 @@ pub fn on_key(s: &mut Viewer, e: &rune::KeyEvent, tx: &mut Tx) -> bool {
         Key::Home => s.go_to_page(0, tx),
         Key::End => s.go_to_page(usize::MAX, tx),
         Key::Function(4) => toggle_sidebar(s, tx),
+        Key::Function(7) => s.toggle_caret(tx),
         Key::Text(c) => match c.as_str() {
             " " if by_page => _ = s.turn_page(if shift { -1 } else { 1 }, tx),
             " " => tx.scroll_page(PAGES, if shift { -1 } else { 1 }),

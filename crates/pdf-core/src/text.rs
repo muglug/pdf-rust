@@ -10,7 +10,8 @@ use hayro::hayro_interpret::hayro_cmap::{BfString, WritingMode};
 use hayro::hayro_interpret::{
     ClipPath, Device, DrawMode, DrawProps, Image, ImageDrawProps, Path, TransparencyGroup,
 };
-use hayro::kurbo::{Affine, Point, Vec2};
+use hayro::hayro_syntax::object::Dict;
+use hayro::kurbo::{self, Affine, Point, Shape, Vec2};
 use unicode_bidi::{BidiClass, BidiInfo, Level, bidi_class};
 
 use crate::geom::Rect;
@@ -25,12 +26,29 @@ const BACKTRACK_FACTOR: f64 = 1.0;
 const ASCENT: f64 = 0.8;
 const DESCENT: f64 = 0.2;
 
-/// The text of a page in reading order, with lines separated by `\n`.
+/// The text of a page in the order it is drawn, with lines separated by `\n`.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PageText {
     text: String,
     /// One box per `char` of `text`, in view space. Line breaks have an empty box.
     rects: Vec<Rect>,
+    /// The marked content each `char` belongs to: an index into `marks`, or one of [`UNMARKED`]
+    /// and [`ARTIFACT`].
+    tags: Vec<u32>,
+    marks: Vec<Mark>,
+}
+
+/// Text that isn't in any numbered marked content.
+const UNMARKED: u32 = u32::MAX;
+/// Text the document says isn't part of its content, such as page numbers.
+const ARTIFACT: u32 = u32::MAX - 1;
+
+/// A numbered marked-content sequence, which the document's structure refers to.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Mark {
+    pub mcid: i32,
+    /// The part of the page that its images and shapes cover.
+    pub area: Rect,
 }
 
 impl PageText {
@@ -62,6 +80,63 @@ impl PageText {
         out
     }
 
+    pub(crate) fn marks(&self) -> &[Mark] {
+        &self.marks
+    }
+
+    /// The characters of each mark, in runs, as `(mark, characters)`. The mark is `None` for text
+    /// outside the numbered ones, and text that isn't content is left out.
+    pub(crate) fn marked_runs(&self) -> Vec<(Option<usize>, Range<usize>)> {
+        let mut out = Vec::new();
+        let mut start = 0;
+        for run in self.tags.chunk_by(|a, b| a == b) {
+            let range = start..start + run.len();
+            start = range.end;
+            match run[0] {
+                ARTIFACT => {}
+                UNMARKED => out.push((None, range)),
+                mark => out.push((Some(mark as usize), range)),
+            }
+        }
+        out
+    }
+
+    /// Some of the text as one would read it aloud: without its line breaks, and with the words
+    /// they split joined again.
+    pub fn prose(&self, ranges: &[Range<usize>]) -> String {
+        let mut out = String::new();
+        let mut chars = self.text.chars().enumerate();
+        let mut at = 0;
+        for range in ranges {
+            // Usually ascending; start again if not.
+            if range.start < at {
+                chars = self.text.chars().enumerate();
+            }
+            let joined = out.is_empty() || at == range.start || out.ends_with(' ');
+            if !joined && !out.ends_with('\n') {
+                out.push('\n');
+            }
+            let part = chars.by_ref().skip_while(|(i, _)| *i < range.start);
+            out.extend(part.take(range.len()).map(|(_, c)| c));
+            at = range.end;
+        }
+        let lines: Vec<&str> = out.split('\n').map(str::trim).collect();
+        let mut joined = String::with_capacity(out.len());
+        for line in lines.into_iter().filter(|l| !l.is_empty()) {
+            let mut before = joined.chars().rev();
+            let splits_word = before.next() == Some('-')
+                && before.next().is_some_and(char::is_alphabetic)
+                && line.starts_with(char::is_lowercase);
+            if splits_word {
+                joined.pop();
+            } else if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(line);
+        }
+        joined
+    }
+
     #[cfg(test)]
     pub(crate) fn for_test(text: &str) -> Self {
         let mut line = 0.0;
@@ -80,6 +155,8 @@ impl PageText {
             .collect();
         Self {
             text: text.to_owned(),
+            tags: vec![UNMARKED; text.chars().count()],
+            marks: Vec::new(),
             rects,
         }
     }
@@ -142,7 +219,13 @@ pub(crate) struct TextDevice {
     last: Option<Pen>,
     /// The first glyph of the last filled run, to skip the stroke of fill-and-stroke text.
     filled: Option<(Affine, usize)>,
+    marks: Vec<Mark>,
+    /// The tag of each marked-content sequence that is open.
+    open: Vec<u32>,
 }
+
+/// A character, its box, and the marked content it belongs to.
+type Char = (char, Rect, u32);
 
 struct Pen {
     origin: Point,
@@ -154,19 +237,22 @@ struct Pen {
 
 #[derive(Default)]
 struct Line {
-    chars: Vec<(char, Rect)>,
+    chars: Vec<Char>,
     /// How many adjacent right-to-left pairs moved left, less how many moved right.
     leftward: i32,
 }
 
 impl TextDevice {
     pub(crate) fn finish(self) -> PageText {
-        let mut out = PageText::default();
+        let mut out = PageText {
+            marks: self.marks,
+            ..PageText::default()
+        };
         for line in self.lines {
             let chars = into_logical_order(line);
             let kept = chars
                 .iter()
-                .rposition(|(c, _)| *c != ' ')
+                .rposition(|(c, ..)| *c != ' ')
                 .map_or(0, |i| i + 1);
             if kept == 0 {
                 continue;
@@ -174,10 +260,15 @@ impl TextDevice {
             if !out.text.is_empty() {
                 out.text.push('\n');
                 out.rects.push(Rect::default());
+                // A break inside a mark belongs to it.
+                let last = out.tags.last().copied();
+                let tag = last.filter(|t| *t == chars[0].2).unwrap_or(ARTIFACT);
+                out.tags.push(tag);
             }
-            for &(c, rect) in &chars[..kept] {
+            for &(c, rect, tag) in &chars[..kept] {
                 out.text.push(c);
                 out.rects.push(rect);
+                out.tags.push(tag);
             }
         }
         out
@@ -215,7 +306,7 @@ impl TextDevice {
                 up: glyph.up,
                 vertical: false,
             };
-            if let Some((_, rect)) = self.line().chars.last_mut() {
+            if let Some((_, rect, _)) = self.line().chars.last_mut() {
                 *rect = reach.rect();
             }
             if let Some(pen) = &mut self.last {
@@ -223,12 +314,13 @@ impl TextDevice {
             }
         }
 
+        let tag = self.tag();
         match self.follow(glyph, dir, size) {
             Follow::NewLine => self.lines.push(Line::default()),
             Follow::Space(rect) => {
                 let line = self.line();
-                if line.chars.last().is_some_and(|(c, _)| *c != ' ') {
-                    line.chars.push((' ', rect));
+                if line.chars.last().is_some_and(|(c, ..)| *c != ' ') {
+                    line.chars.push((' ', rect, tag));
                 }
             }
             Follow::Adjacent => {}
@@ -239,16 +331,16 @@ impl TextDevice {
         let before = line.chars.last().copied();
         let mut add = |c: char| {
             if let Some(parts) = split_ligature(c) {
-                line.chars.extend(parts.chars().map(|c| (c, rect)));
+                line.chars.extend(parts.chars().map(|c| (c, rect, tag)));
             } else if let Some(c) = clean(c) {
-                line.chars.push((c, rect));
+                line.chars.push((c, rect, tag));
             }
         };
         match &glyph.text {
             Glyphs::One(c) => add(*c),
             Glyphs::Many(s) => s.chars().for_each(add),
         }
-        if let (Some((a, ra)), Some(&(b, rb))) = (before, line.chars.last())
+        if let (Some((a, ra, _)), Some(&(b, rb, _))) = (before, line.chars.last())
             && is_rtl(a)
             && is_rtl(b)
         {
@@ -262,6 +354,21 @@ impl TextDevice {
             size,
             vertical: glyph.vertical,
         });
+    }
+
+    fn tag(&self) -> u32 {
+        self.open.last().copied().unwrap_or(UNMARKED)
+    }
+
+    /// Notes that something was drawn on part of the page.
+    fn cover(&mut self, area: kurbo::Rect) {
+        let tag = self.tag();
+        if let Some(mark) = self.marks.get_mut(tag as usize)
+            && area.is_finite()
+        {
+            let area = Rect::around(&[(area.x0, area.y0), (area.x1, area.y1)]);
+            mark.area = mark.area.union(&area);
+        }
     }
 
     fn line(&mut self) -> &mut Line {
@@ -418,8 +525,8 @@ fn is_rtl(c: char) -> bool {
 
 /// PDFs usually store right-to-left text in visual order. Running the bidirectional algorithm
 /// over it, as `src/core/bidi.js` does, recovers the logical order that people search and copy.
-fn into_logical_order(line: Line) -> Vec<(char, Rect)> {
-    let rtl = line.chars.iter().filter(|(c, _)| is_rtl(*c)).count();
+fn into_logical_order(line: Line) -> Vec<Char> {
+    let rtl = line.chars.iter().filter(|(c, ..)| is_rtl(*c)).count();
     if rtl == 0 || line.leftward > 0 {
         return line.chars;
     }
@@ -429,7 +536,7 @@ fn into_logical_order(line: Line) -> Vec<(char, Rect)> {
     } else {
         Level::rtl()
     };
-    let text: String = line.chars.iter().map(|(c, _)| *c).collect();
+    let text: String = line.chars.iter().map(|(c, ..)| *c).collect();
     let info = BidiInfo::new(&text, Some(base));
     let levels: Vec<Level> = text.char_indices().map(|(i, _)| info.levels[i]).collect();
     BidiInfo::reorder_visual(&levels)
@@ -521,12 +628,42 @@ impl<'a> Device<'a> for TextDevice {
         }
     }
 
-    fn draw_path(&mut self, _: &Path, _: DrawProps<'a>, _: &DrawMode) {}
+    fn draw_path(&mut self, path: &Path, props: DrawProps<'a>, _: &DrawMode) {
+        if (self.tag() as usize) < self.marks.len() {
+            self.cover((props.transform * &**path).bounding_box());
+        }
+    }
     fn push_clip_path(&mut self, _: &ClipPath) {}
     fn push_transparency_group(&mut self, _: TransparencyGroup<'a>) {}
-    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+    fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        let (w, h) = (f64::from(image.width()), f64::from(image.height()));
+        self.cover(
+            props
+                .transform
+                .transform_rect_bbox(kurbo::Rect::new(0.0, 0.0, w, h)),
+        );
+    }
     fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
+
+    fn begin_marked_content(&mut self, tag: &[u8], properties: Option<&Dict<'_>>) {
+        let tag = match properties.and_then(|p| p.get::<i32>("MCID")) {
+            Some(mcid) if mcid >= 0 => {
+                self.marks.push(Mark {
+                    mcid,
+                    area: Rect::default(),
+                });
+                self.marks.len() as u32 - 1
+            }
+            _ if tag == b"Artifact" => ARTIFACT,
+            _ => self.tag(),
+        };
+        self.open.push(tag);
+    }
+
+    fn end_marked_content(&mut self) {
+        self.open.pop();
+    }
 }
 
 #[cfg(test)]

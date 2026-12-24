@@ -1,5 +1,6 @@
 //! A read-only PDF viewer: pdf.js's, on the Rune UI framework.
 
+mod access;
 mod app;
 mod dialogs;
 mod find;

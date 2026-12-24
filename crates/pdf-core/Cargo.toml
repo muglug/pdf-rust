@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 hayro.workspace = true
+roxmltree = "0.20"
 unicode-bidi = "0.3"
 unicode-normalization = "0.1"
 unicode-segmentation = "1"

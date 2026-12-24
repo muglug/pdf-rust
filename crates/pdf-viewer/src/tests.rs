@@ -1,12 +1,15 @@
 //! Drives the whole interface without a window, on pdf.js's own test documents.
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use pdf_core::Rotation;
-use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use rune::a11y::Role;
+use rune::{Color, Env, Key, KeyEvent, Mods, Runtime, SystemContrast};
 
-use crate::app::{FIND_INPUT, PAGE_INPUT, Panel, Viewer};
+use crate::app::{ColorChoice, FIND_INPUT, PAGE_INPUT, Panel, Viewer};
 use crate::layout::{Scroll, Spread, Zoom};
 
 struct Window {
@@ -120,6 +123,74 @@ impl Window {
         }
         self.rt.pointer_up(to.0, to.1);
         self.frames(2);
+    }
+
+    /// What a screen reader is given for a page, one element per line, indented by depth.
+    fn read_aloud(&self, page: usize) -> String {
+        let tree = self.rt.accessibility_tree();
+        let nodes: HashMap<_, _> = tree.nodes.iter().map(|(id, n)| (*id, n)).collect();
+        let name = format!("Page {}", self.rt.state.page_label(page));
+        let page = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.role() == Role::Region && n.label() == Some(&name));
+        let mut out = String::new();
+        let mut stack: Vec<_> = page.map(|(id, _)| (*id, 0)).into_iter().collect();
+        while let Some((id, depth)) = stack.pop() {
+            let node = nodes[&id];
+            stack.extend(node.children().iter().rev().map(|c| (*c, depth + 1)));
+            // The letters of a line, which only matter to the text cursor.
+            if node.role() == Role::TextRun {
+                continue;
+            }
+            let _ = write!(out, "{}{:?}", "  ".repeat(depth), node.role());
+            for (what, value) in [
+                ("", node.label()),
+                ("= ", node.value()),
+                ("description ", node.description()),
+                ("lang ", node.language()),
+            ] {
+                if let Some(value) = value {
+                    let _ = write!(out, " {what}{value:?}");
+                }
+            }
+            for (what, value) in [
+                ("level", node.level()),
+                ("rows", node.row_count()),
+                ("columns", node.column_count()),
+                ("row", node.row_index()),
+                ("column", node.column_index()),
+                ("row-span", node.row_span()),
+                ("column-span", node.column_span()),
+            ] {
+                if let Some(value) = value {
+                    let _ = write!(out, " {what}={value}");
+                }
+            }
+            if let Some(on) = node.toggled() {
+                let _ = write!(out, " {on:?}");
+            }
+            for (what, on) in [
+                ("read-only", node.is_read_only()),
+                ("required", node.is_required()),
+                ("disabled", node.is_disabled()),
+            ] {
+                if on {
+                    let _ = write!(out, " {what}");
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    /// The name of what has the keyboard, as a screen reader is told it.
+    fn focused(&self) -> String {
+        let tree = self.rt.accessibility_tree();
+        let node = tree.nodes.iter().find(|(id, _)| *id == tree.focus);
+        node.and_then(|(_, n)| n.label())
+            .unwrap_or_default()
+            .to_owned()
     }
 
     fn has(&self, key: &str) -> bool {
@@ -345,6 +416,27 @@ fn a_password_is_asked_for_until_it_is_right() {
 }
 
 #[test]
+fn an_encrypted_attachment_asks_for_its_password_when_saved() {
+    let mut w = Window::open("auth-event-ef-open.pdf");
+    assert!(w.rt.state.password.is_none());
+    w.rt.state.panel = Some(Panel::Attachments);
+    w.command('=');
+    w.click("attachment-0");
+    assert!(w.has("password-input"));
+    w.type_text("no");
+    w.key(Key::Enter, Mods::default());
+    w.until("the second prompt", |s| {
+        s.password.as_ref().is_some_and(|p| p.wrong)
+    });
+    w.frames(3);
+    w.type_text("000000");
+    w.key(Key::Enter, Mods::default());
+    w.until("the attachment", |s| s.password.is_none());
+    let open = w.rt.state.doc.as_ref().unwrap();
+    assert!(!open.locked && open.attachments[0].data.is_some());
+}
+
+#[test]
 fn a_damaged_file_leaves_the_open_document_alone() {
     let mut w = Window::open("tracemonkey.pdf");
     w.rt.state.open_path(&pdf("poppler-85140-0.pdf"));
@@ -437,4 +529,156 @@ fn presentation_mode_shows_one_page_and_restores_the_view() {
     w.key(Key::Escape, Mods::default());
     assert!(w.has("toolbar"));
     assert_eq!((w.rt.state.spread, w.rt.state.current()), (Spread::Odd, 1));
+}
+
+#[test]
+fn a_tagged_document_is_read_by_its_structure() {
+    let w = Window::open("structure_simple.pdf");
+    let expected = r#"
+Region "Page 1"
+  Heading "Heading 1" lang "en-US" level=0
+    Label = "Heading 1" lang "en-US"
+  Paragraph lang "en-US"
+    Label = "This paragraph 1." lang "en-US"
+  Heading "Heading 2" lang "en-US" level=1
+    Label = "Heading 2" lang "en-US"
+  Paragraph lang "en-US"
+    Label = "This paragraph 2." lang "en-US"
+"#;
+    assert_eq!(w.read_aloud(0), expected.trim_start());
+}
+
+#[test]
+fn tables_lists_and_formulas_are_read_as_such() {
+    let table = Window::open("bug2014080.pdf").read_aloud(0);
+    for line in [
+        "Table lang \"en\" rows=6 columns=3",
+        "RowHeader lang \"en\" row=1 column=0 row-span=1 column-span=1\n        Label = \"Monday\"",
+        "Cell lang \"en\" row=1 column=2 row-span=1 column-span=1\n        Label = \"15\"",
+    ] {
+        assert!(table.contains(line), "no {line} in\n{table}");
+    }
+    let formulas = Window::open("bug1937438_mml_from_latex.pdf").read_aloud(0);
+    for line in [
+        "List lang",
+        "Label = \"1. a first item;\"",
+        "Label = \"Some inline mathematics involving x ∈ R.\"",
+        "Label = \"c = the square root of a squared + b squared, end root\"",
+    ] {
+        assert!(formulas.contains(line), "no {line} in\n{formulas}");
+    }
+}
+
+#[test]
+fn form_fields_are_labelled_controls() {
+    let text = Window::open("annotation-text-widget.pdf").read_aloud(0);
+    assert!(
+        text.contains("TextInput \"Single line, length 10\" = \"Lorem ipsu\" read-only"),
+        "{text}"
+    );
+    let buttons = Window::open("annotation-button-widget.pdf").read_aloud(0);
+    assert!(
+        buttons.contains("CheckBox \"Check box, checked\" True read-only"),
+        "{buttons}"
+    );
+}
+
+#[test]
+fn text_under_the_structure_can_still_be_selected() {
+    let mut w = Window::open("structure_simple.pdf");
+    let [x, y, width, h] = w.text_at(0, "This paragraph 1.");
+    w.drag((x + 1.0, y + h / 2.0), (x + width - 1.0, y + h / 2.0));
+    assert_eq!(w.rt.selected_text().as_deref(), Some("This paragraph 1."));
+}
+
+#[test]
+fn links_can_be_followed_with_the_keyboard() {
+    let mut w = Window::open("bug2009627.pdf");
+    for _ in 0..8 {
+        w.command('=');
+    }
+    let mut stops = Vec::new();
+    for _ in 0..40 {
+        w.key(Key::Tab, Mods::default());
+        let name = w.focused();
+        if name == "1.1 Mathematics" {
+            break;
+        }
+        stops.push(name);
+    }
+    assert!(stops.iter().any(|n| n == "Zoom In"), "{stops:?}");
+    assert!(
+        stops.iter().any(|n| n == "1 Document structures"),
+        "{stops:?}"
+    );
+    let before = w.rt.state.offset;
+    w.key(Key::Enter, Mods::default());
+    w.frames(5);
+    assert_ne!(w.rt.state.offset, before, "went to the section");
+}
+
+#[test]
+fn the_caret_moves_through_the_text_and_selects() {
+    let mut w = Window::open("structure_simple.pdf");
+    w.key(Key::Function(7), Mods::default());
+    w.frames(3);
+    assert!(w.rt.state.caret);
+    let said = w.rt.take_announcements();
+    assert_eq!(said[0].0, "Caret browsing on");
+    // The caret needs the text itself, so that is what screen readers get too.
+    assert!(!w.read_aloud(0).contains("Heading \""));
+    let shift = Mods {
+        shift: true,
+        ..Mods::default()
+    };
+    w.key(Key::Right, Mods::default());
+    for _ in 0..4 {
+        w.key(Key::Right, shift);
+    }
+    assert_eq!(w.rt.selected_text().as_deref(), Some("eadi"));
+    w.key(Key::Function(7), Mods::default());
+    w.frames(3);
+    assert!(w.read_aloud(0).contains("Heading \""));
+}
+
+#[test]
+fn the_caret_scrolls_from_page_to_page() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.key(Key::Function(7), Mods::default());
+    w.frames(3);
+    for _ in 0..400 {
+        w.key(Key::Down, Mods::default());
+        std::thread::sleep(Duration::from_millis(1));
+        if w.rt.state.current() == 2 {
+            return;
+        }
+    }
+    panic!("stuck on page {}", w.rt.state.current() + 1);
+}
+
+#[test]
+fn pages_can_be_drawn_in_other_colors() {
+    let mut w = Window::open("structure_simple.pdf");
+    let shown = |s: &Viewer| s.doc.as_ref().unwrap().drawn[&0].shot.colors;
+    assert_eq!(shown(&w.rt.state), None);
+    w.rt.state.set_colors(ColorChoice::YellowOnBlack);
+    w.until("yellow text", |s| {
+        shown(s).is_some_and(|c| c.text == [255, 255, 0])
+    });
+    w.rt.state.set_colors(ColorChoice::Automatic);
+    w.until("the page's own colors", |s| shown(s).is_none());
+    let color = Color::srgb_u8;
+    w.rt.set_system_contrast(Some(SystemContrast {
+        window: color(32, 32, 32),
+        text: color(250, 250, 250),
+        highlight: color(0, 255, 255),
+        highlight_text: color(0, 0, 0),
+        disabled: color(128, 128, 128),
+        button: color(32, 32, 32),
+        button_text: color(250, 250, 250),
+        link: color(255, 255, 0),
+    }));
+    w.until("the colors of the system", |s| {
+        shown(s).is_some_and(|c| c.background == [32, 32, 32] && c.text == [250, 250, 250])
+    });
 }

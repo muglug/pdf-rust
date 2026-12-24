@@ -41,6 +41,7 @@ pub fn install(mut app: App<Viewer>) -> App<Viewer> {
                 ("Rotate Clockwise", "", |s, tx| s.rotate(true, tx)),
                 ("Rotate Counterclockwise", "", |s, tx| s.rotate(false, tx)),
                 ("Toggle Sidebar", "", view::toggle_sidebar),
+                ("Caret Browsing", "", |s, tx| s.toggle_caret(tx)),
                 ("Presentation Mode", "mod+alt+p", |s, tx| {
                     s.toggle_presentation(tx)
                 }),

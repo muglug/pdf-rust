@@ -8,10 +8,13 @@ use crate::document::Document;
 use crate::geom::Rect;
 use crate::search::SearchText;
 use crate::strings;
+use crate::structure::Id;
 use crate::text::PageText;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Link {
+    /// The annotation it comes from, unless it was found in the text.
+    pub id: Option<Id>,
     /// The clickable areas in view space: one per line of a wrapped link.
     pub rects: Vec<Rect>,
     pub action: Action,
@@ -20,6 +23,7 @@ pub struct Link {
 /// An annotation with text to show when hovered.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Note {
+    pub id: Option<Id>,
     pub author: String,
     pub text: String,
     /// In view space, rounded out to whole points.
@@ -44,6 +48,10 @@ pub(crate) fn annotations<'a>(doc: &'a Document, page: usize) -> Vec<Dict<'a>> {
         .collect()
 }
 
+fn id_of(annot: &Dict<'_>) -> Option<Id> {
+    annot.obj_id().map(|id| (id.obj_number, id.gen_number))
+}
+
 pub(crate) fn read_links(doc: &Document, page: usize) -> Vec<Link> {
     let mut links = Vec::new();
     for annot in annotations(doc, page) {
@@ -59,13 +67,17 @@ pub(crate) fn read_links(doc: &Document, page: usize) -> Vec<Link> {
         let rects = quad_rects(doc, page, &annot)
             .or_else(|| Some(vec![view_rect(doc, page, annot.get::<PdfRect>("Rect")?)?]));
         if let Some(rects) = rects {
-            links.push(Link { rects, action });
+            links.push(Link {
+                id: id_of(&annot),
+                rects,
+                action,
+            });
         }
     }
     links
 }
 
-fn view_rect(doc: &Document, page: usize, r: PdfRect) -> Option<Rect> {
+pub(crate) fn view_rect(doc: &Document, page: usize, r: PdfRect) -> Option<Rect> {
     let a = doc.to_view(page, Some(r.x0 as f32), Some(r.y0 as f32));
     let b = doc.to_view(page, Some(r.x1 as f32), Some(r.y1 as f32));
     let rect = Rect::around(&[
@@ -134,6 +146,7 @@ pub(crate) fn read_notes(doc: &Document, page: usize) -> Vec<Note> {
             }
             let r = view_rect(doc, page, annot.get::<PdfRect>("Rect")?)?;
             Some(Note {
+                id: id_of(&annot),
                 author: string(&annot, "T"),
                 text,
                 rect: [
@@ -163,6 +176,7 @@ pub(crate) fn infer_links(text: &PageText, existing: &[Link]) -> Vec<Link> {
         };
         if !rects.is_empty() && !rects.iter().any(overlaps) {
             links.push(Link {
+                id: None,
                 rects,
                 action: Action::Uri(url),
             });
@@ -286,6 +300,7 @@ mod tests {
     fn existing_links_win() {
         let page = PageText::for_test("http://a.org");
         let existing = Link {
+            id: None,
             rects: page.range_rects(0..12),
             action: Action::Uri("http://real.org".into()),
         };

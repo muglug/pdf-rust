@@ -12,7 +12,7 @@ use hayro::hayro_syntax::object::{
 };
 
 use crate::document::Document;
-use crate::strings;
+use crate::{encryption, strings};
 
 /// A layer, or a heading that groups the layers below it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -26,36 +26,46 @@ pub struct Layer {
 }
 
 pub(crate) fn read(doc: &Document) -> Vec<Layer> {
-    let Some(properties) = doc
-        .catalog()
-        .and_then(|c| c.get::<Dict<'_>>("OCProperties"))
-    else {
+    let (Some(properties), Some(visible)) = (properties(doc), default_visibility(doc)) else {
         return Vec::new();
     };
-    let config = properties.get::<Dict<'_>>("D").unwrap_or_default();
-    let refs = |dict: &Dict<'_>, key: &str| -> Vec<ObjRef> {
-        dict.get::<Array<'_>>(key)
-            .map(|a| a.raw_iter().filter_map(|i| i.as_obj_ref()).collect())
-            .unwrap_or_default()
-    };
     let all = refs(&properties, "OCGs");
-    let base_on = config
-        .get::<Name<'_>>("BaseState")
-        .is_none_or(|s| s.as_ref() != b"OFF");
-    let (on, off) = (refs(&config, "ON"), refs(&config, "OFF"));
     let mut reader = Reader {
         doc,
         known: all.iter().copied().collect(),
-        visible: Box::new(move |r| !off.contains(&r) && (base_on || on.contains(&r))),
+        visible,
         listed: HashSet::new(),
         out: Vec::new(),
     };
+    let config = properties.get::<Dict<'_>>("D").unwrap_or_default();
     match config.get::<Array<'_>>("Order") {
         Some(order) => reader.order(&order, 0),
         // Without an order, list everything.
         None => all.iter().for_each(|r| reader.layer(*r, 0)),
     }
     reader.out
+}
+
+fn properties(doc: &Document) -> Option<Dict<'_>> {
+    doc.catalog()?.get("OCProperties")
+}
+
+fn refs(dict: &Dict<'_>, key: &str) -> Vec<ObjRef> {
+    dict.get::<Array<'_>>(key)
+        .map(|a| a.raw_iter().filter_map(|i| i.as_obj_ref()).collect())
+        .unwrap_or_default()
+}
+
+/// Whether the document shows a layer at first.
+fn default_visibility(doc: &Document) -> Option<Box<dyn Fn(ObjRef) -> bool>> {
+    let config = properties(doc)?.get::<Dict<'_>>("D").unwrap_or_default();
+    let base_on = config
+        .get::<Name<'_>>("BaseState")
+        .is_none_or(|s| s.as_ref() != b"OFF");
+    let (on, off) = (refs(&config, "ON"), refs(&config, "OFF"));
+    Some(Box::new(move |r| {
+        !off.contains(&r) && (base_on || on.contains(&r))
+    }))
 }
 
 struct Reader<'a> {
@@ -128,10 +138,17 @@ pub(crate) fn with_visibility(doc: &Document, visible: &HashSet<(u32, i32)>) -> 
         .raw_iter()
         .filter_map(|i| i.as_obj_ref())
         .collect();
+    // Groups the document doesn't list stay as they are.
+    let listed: HashSet<_> = read(doc).into_iter().filter_map(|l| l.id).collect();
+    let by_default = default_visibility(doc)?;
+    let is_shown = |r: &ObjRef| {
+        let id = (r.obj_number, r.gen_number);
+        visible.contains(&id) || !listed.contains(&id) && by_default(*r)
+    };
     let list = |shown: bool| {
         groups
             .iter()
-            .filter(|r| visible.contains(&(r.obj_number, r.gen_number)) == shown)
+            .filter(|r| is_shown(r) == shown)
             .fold(String::new(), |mut out, r| {
                 let _ = write!(out, "{} {} R ", r.obj_number, r.gen_number);
                 out
@@ -152,10 +169,9 @@ pub(crate) fn with_visibility(doc: &Document, visible: &HashSet<(u32, i32)>) -> 
     );
     file.extend_from_slice(object.as_bytes());
     let xref_at = file.len();
-    let trailer = trailer_extras(doc.bytes());
+    let trailer = encryption::trailer_entries(doc.bytes());
     let update = format!(
-        "xref\n{} 1\n{object_at:010} {:05} n \ntrailer\n<< /Size {} /Root {} {} R /Prev {previous} {trailer}>>\n\
-         startxref\n{xref_at}\n%%EOF\n",
+        "xref\n{} 1\n{object_at:010} {:05} n \ntrailer\n<< /Size {} /Root {} {} R /Prev {previous} ",
         root.obj_number,
         root.gen_number,
         doc.object_count().max(root.obj_number as usize) + 1,
@@ -163,6 +179,8 @@ pub(crate) fn with_visibility(doc: &Document, visible: &HashSet<(u32, i32)>) -> 
         root.gen_number,
     );
     file.extend_from_slice(update.as_bytes());
+    file.extend_from_slice(&trailer);
+    file.extend_from_slice(format!(">>\nstartxref\n{xref_at}\n%%EOF\n").as_bytes());
     Some(file)
 }
 
@@ -176,26 +194,4 @@ fn last_startxref(file: &[u8]) -> Option<usize> {
         .map(|b| char::from(*b))
         .collect();
     digits.parse().ok()
-}
-
-/// `/Encrypt` and `/ID` must be repeated in the newest trailer for decryption to keep working.
-fn trailer_extras(file: &[u8]) -> String {
-    let mut out = String::new();
-    if let Some(at) = file.windows(8).rposition(|w| w == b"/Encrypt") {
-        let reference: String = file[at + 8..]
-            .iter()
-            .take(32)
-            .map(|b| char::from(*b))
-            .collect();
-        let mut words = reference.split_whitespace();
-        if let (Some(number), Some(generation), Some(r)) =
-            (words.next(), words.next(), words.next())
-            && number.parse::<u32>().is_ok()
-            && generation.parse::<u32>().is_ok()
-            && r.starts_with('R')
-        {
-            let _ = write!(out, "/Encrypt {number} {generation} R ");
-        }
-    }
-    out
 }

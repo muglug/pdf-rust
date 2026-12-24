@@ -12,11 +12,13 @@ use hayro::kurbo::Point;
 
 use crate::attachments::{self, Attachment};
 use crate::dest::{self, Destination};
+use crate::fields::{self, Field};
 use crate::layers::{self, Layer};
 use crate::links::{self, Link, Note};
 use crate::outline::{self, OutlineItem};
+use crate::structure::{self, Structure};
 use crate::text::PageText;
-use crate::{appearance, labels, strings};
+use crate::{appearance, decrypted, encryption, labels, strings};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OpenError {
@@ -99,6 +101,9 @@ pub struct Document {
     pdf: Arc<Pdf>,
     page_ids: Arc<HashMap<ObjectIdentifier, usize>>,
     password: Arc<str>,
+    /// The file as given, when `pdf` was read from a changed copy because only the attachments
+    /// are encrypted.
+    locked: Option<Arc<Vec<u8>>>,
     /// Made-up appearances to draw over each page, made when first needed.
     overlays: Arc<[OnceLock<Option<Box<Document>>>]>,
 }
@@ -106,16 +111,22 @@ pub struct Document {
 impl Document {
     pub fn open(bytes: Vec<u8>, password: Option<&str>) -> Result<Self, OpenError> {
         let given = password.unwrap_or_default();
-        let pdf = Pdf::new_with_password(bytes, given).map_err(|e| match e {
-            LoadPdfError::Decryption(DecryptionError::PasswordProtected) if given.is_empty() => {
-                OpenError::PasswordNeeded
+        let bytes = Arc::new(bytes);
+        let mut result = load(bytes.clone(), given);
+        if let Err(OpenError::WrongPassword) = result {
+            let prepared = encryption::prepare(given);
+            if prepared != given {
+                result = load(bytes.clone(), &prepared);
             }
-            LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
-                OpenError::WrongPassword
-            }
-            LoadPdfError::Decryption(_) => OpenError::Encryption,
-            LoadPdfError::Invalid => OpenError::Invalid,
-        })?;
+        }
+        let mut locked = None;
+        if let Err(OpenError::PasswordNeeded) = result
+            && let Some(pdf) = encryption::without_attachments(&bytes)
+        {
+            result = Ok(pdf);
+            locked = Some(bytes);
+        }
+        let pdf = result?;
         if pdf.pages().is_empty() {
             return Err(OpenError::Invalid);
         }
@@ -131,12 +142,36 @@ impl Document {
             pdf: Arc::new(pdf),
             page_ids: Arc::new(page_ids),
             password: given.into(),
+            locked,
         })
+    }
+
+    /// Whether the document can be read but its attachments need a password. If so, open
+    /// [`Self::bytes`] again with the password to read them.
+    pub fn attachments_locked(&self) -> bool {
+        self.locked.is_some()
+    }
+
+    /// Whether the file is encrypted, even if it opens without a password.
+    pub fn is_encrypted(&self) -> bool {
+        encryption::is_encrypted(self.bytes())
     }
 
     /// The file exactly as it was opened.
     pub fn bytes(&self) -> &[u8] {
-        self.pdf.data().as_ref()
+        match &self.locked {
+            Some(original) => original,
+            None => self.pdf.data().as_ref(),
+        }
+    }
+
+    /// The file as other programs can print it: without its encryption, if it has any.
+    pub fn printable(&self) -> Vec<u8> {
+        if self.is_encrypted() {
+            decrypted::copy(self)
+        } else {
+            self.bytes().to_vec()
+        }
     }
 
     pub fn page_count(&self) -> usize {
@@ -184,6 +219,21 @@ impl Document {
 
     pub fn notes(&self, page: usize) -> Vec<Note> {
         links::read_notes(self, page)
+    }
+
+    /// The form fields on a page.
+    pub fn fields(&self, page: usize) -> Vec<Field> {
+        fields::read(self, page)
+    }
+
+    /// The structure of a page, if the document is tagged. `text` is that of the page.
+    pub fn structure(&self, page: usize, text: &PageText) -> Option<Structure> {
+        structure::read(self, page, text)
+    }
+
+    /// The language the document says it's in, as a tag such as `en-US`.
+    pub fn language(&self) -> Option<String> {
+        structure::language(self)
     }
 
     pub fn info(&self) -> Info {
@@ -324,6 +374,17 @@ impl Document {
         };
         (has_x.then_some(at.x as f32), has_y.then_some(at.y as f32))
     }
+}
+
+fn load(bytes: Arc<Vec<u8>>, password: &str) -> Result<Pdf, OpenError> {
+    Pdf::new_with_password(bytes, password).map_err(|e| match e {
+        LoadPdfError::Decryption(DecryptionError::PasswordProtected) if password.is_empty() => {
+            OpenError::PasswordNeeded
+        }
+        LoadPdfError::Decryption(DecryptionError::PasswordProtected) => OpenError::WrongPassword,
+        LoadPdfError::Decryption(_) => OpenError::Encryption,
+        LoadPdfError::Invalid => OpenError::Invalid,
+    })
 }
 
 fn version_name(version: PdfVersion) -> &'static str {

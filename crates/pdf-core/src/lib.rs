@@ -6,26 +6,33 @@
 
 mod appearance;
 mod attachments;
+mod decrypted;
 mod dest;
 mod document;
+mod encryption;
+mod fields;
 mod geom;
 mod labels;
 mod layers;
 mod links;
+mod mathml;
 mod outline;
 mod render;
 mod search;
 mod strings;
+mod structure;
 mod text;
 mod tree;
 
 pub use attachments::Attachment;
 pub use dest::{Action, DestKind, Destination, NamedAction};
 pub use document::{Document, Info, InitialView, OpenError, PageInfo, PageLayout, SidebarMode};
+pub use fields::{Field, FieldKind};
 pub use geom::{Rect, Rotation};
 pub use layers::Layer;
 pub use links::{Link, Note};
 pub use outline::OutlineItem;
 pub use render::{Bitmap, Region, Session};
 pub use search::{Match, SearchOptions, SearchText};
+pub use structure::{Child, Element, Id, Scope, Structure, TableInfo};
 pub use text::PageText;
