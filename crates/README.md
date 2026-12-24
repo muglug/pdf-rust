@@ -22,6 +22,10 @@ rune bundle -p pdf-viewer --format app
   character, search, outline, links, attachments, layers, page labels.
 - `pdf-viewer`: the app, which replaces `web/`.
 
+The sidebar is a single rail of page thumbnails, which scrolls as the pages do. F4 hides it. The
+outline and the lists of attachments and layers that PDF.js has there aren't shown. Files attached
+to a page can be saved from the page.
+
 It selects, copies and searches text as PDF.js does. Find has the same options (highlight all,
 match case, diacritics, whole words) and matches across line breaks and hyphens.
 

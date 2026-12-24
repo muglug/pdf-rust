@@ -13,10 +13,7 @@ use rune_kit::{
 };
 
 use crate::access::{self, Control, Node, Role};
-use crate::app::{
-    ColorChoice, FIND_INPUT, Open, PAGE_INPUT, PAGES, Page, Panel, Popup, SHEET, THUMB_WIDTH,
-    Viewer,
-};
+use crate::app::{ColorChoice, FIND_INPUT, Open, PAGE_INPUT, PAGES, Page, Popup, SHEET, Viewer};
 use crate::bars::{self, Look, Of};
 use crate::find::Wrapped;
 use crate::icons;
@@ -62,8 +59,8 @@ pub fn view(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
     } else {
         root = root.child(toolbar(s, cx.chrome_insets(), &k, &mut layer));
         let mut body = row().grow(1.0).min_h(0.0).w_full().items_stretch();
-        if let (Some(panel), Some(open)) = (s.panel, &s.doc) {
-            body = body.child(sidebar::view(s, open, panel, &k));
+        if let (true, Some(open)) = (s.rail, &s.doc) {
+            body = body.child(sidebar::view(s, open, &k));
         }
         let mut main = el()
             .key("main")
@@ -189,7 +186,7 @@ fn toolbar(s: &Viewer, window: ChromeInsets, k: &Kit, layer: &mut Vec<El>) -> El
         .center_y()
         .child(
             tool(&icons::SIDEBAR, "Toggle Sidebar", "F4")
-                .pressed(s.panel.is_some())
+                .pressed(s.rail)
                 .disabled(none)
                 .on_press(toggle_sidebar)
                 .build(k)
@@ -350,12 +347,7 @@ pub fn toggle_sidebar(s: &mut Viewer, tx: &mut Tx) {
     if s.doc.is_none() {
         return;
     }
-    let has_outline = s.doc.as_ref().is_some_and(|d| !d.outline.is_empty());
-    s.show_panel(match s.panel {
-        Some(_) => None,
-        None if has_outline => Some(Panel::Outline),
-        None => Some(Panel::Thumbnails),
-    });
+    s.show_rail(!s.rail);
     tx.instant();
 }
 
@@ -708,11 +700,7 @@ fn restyle_bars(s: &Viewer, dark: bool) {
         (true, false) => 0.0,
         (false, _) => bars::corner(look),
     };
-    let start = if s.panel.is_some() {
-        0.0
-    } else {
-        bars::corner(look)
-    };
+    let start = if s.rail { 0.0 } else { bars::corner(look) };
     s.bar(Of::Pages).restyle(look, dark, [0.0, end(across)]);
     s.bar(Of::PagesAcross)
         .restyle(look, dark, [start, end(down)]);
@@ -1263,6 +1251,3 @@ pub fn on_key_capture(s: &mut Viewer, e: &rune::KeyEvent, tx: &mut Tx) -> bool {
         false
     }
 }
-
-/// The width a thumbnail takes in the sidebar.
-pub const THUMB_CELL: f32 = THUMB_WIDTH + 24.0;

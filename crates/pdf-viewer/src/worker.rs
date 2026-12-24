@@ -10,8 +10,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use pdf_core::{
-    Attachment, Bitmap, Document, Field, Info, InitialView, Layer, Link, Note, OpenError,
-    OutlineItem, PageAttachment, PageText, Region, Rotation, SearchText, Session, Structure,
+    Attachment, Bitmap, Document, Field, Info, InitialView, Link, Note, OpenError, PageAttachment,
+    PageText, Region, Rotation, SearchText, Session, Structure,
 };
 use rune::Waker;
 
@@ -84,9 +84,7 @@ pub struct Loaded {
     pub view: InitialView,
     pub labels: Option<Vec<String>>,
     pub lang: Option<String>,
-    pub outline: Vec<OutlineItem>,
     pub attachments: Vec<Attachment>,
-    pub layers: Vec<Layer>,
     pub visible_layers: HashSet<LayerId>,
     pub radio_groups: Vec<Vec<LayerId>>,
     pub fingerprint: String,
@@ -101,9 +99,7 @@ impl Loaded {
             view: doc.initial_view(),
             labels: doc.labels(),
             lang: doc.language(),
-            outline: doc.outline(),
             attachments: doc.attachments(),
-            layers: doc.layers(),
             radio_groups: doc.radio_groups(),
             fingerprint: doc.fingerprint(),
             visible_layers,

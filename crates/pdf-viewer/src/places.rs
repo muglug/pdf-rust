@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use pdf_core::Rotation;
 
-use crate::app::{Panel, Place};
+use crate::app::Place;
 use crate::layout::{MAX_ZOOM, MIN_ZOOM, Scroll, Spread, Zoom};
 
 /// As many documents as pdf.js remembers.
@@ -22,7 +22,8 @@ pub struct View {
     pub place: Place,
     pub zoom: Zoom,
     pub rotation: Rotation,
-    pub panel: Option<Panel>,
+    /// Whether the thumbnails showed.
+    pub rail: bool,
     pub scroll: Scroll,
     pub spread: Spread,
 }
@@ -80,13 +81,7 @@ const ROTATIONS: [(&str, Rotation); 4] = [
     ("180", Rotation::Half),
     ("270", Rotation::ThreeQuarter),
 ];
-const PANELS: [(&str, Option<Panel>); 5] = [
-    ("none", None),
-    ("thumbnails", Some(Panel::Thumbnails)),
-    ("outline", Some(Panel::Outline)),
-    ("attachments", Some(Panel::Attachments)),
-    ("layers", Some(Panel::Layers)),
-];
+const RAILS: [(&str, bool); 2] = [("shown", true), ("hidden", false)];
 const SCROLLS: [(&str, Scroll); 4] = [
     ("vertical", Scroll::Vertical),
     ("horizontal", Scroll::Horizontal),
@@ -125,9 +120,9 @@ fn write(fingerprint: &str, view: &View) -> String {
     let mut out = format!("{fingerprint} page={} x={x} y={y} zoom={zoom}", page + 1);
     let _ = writeln!(
         out,
-        " rotation={} panel={} scroll={} spread={}",
+        " rotation={} rail={} scroll={} spread={}",
         name(&ROTATIONS, &view.rotation),
-        name(&PANELS, &view.panel),
+        name(&RAILS, &view.rail),
         name(&SCROLLS, &view.scroll),
         name(&SPREADS, &view.spread),
     );
@@ -154,7 +149,8 @@ fn parse(line: &str) -> Option<View> {
             None => Zoom::Scale(number("zoom")?.clamp(MIN_ZOOM, MAX_ZOOM)),
         },
         rotation: named(&ROTATIONS, value("rotation")?)?,
-        panel: named(&PANELS, value("panel")?)?,
+        // Older versions wrote something else.
+        rail: value("rail").and_then(|v| named(&RAILS, v)).unwrap_or(true),
         scroll: named(&SCROLLS, value("scroll")?)?,
         spread: named(&SPREADS, value("spread")?)?,
     })
@@ -180,7 +176,7 @@ mod tests {
                 Zoom::Scale(1.1)
             },
             rotation: Rotation::Quarter,
-            panel: Some(Panel::Outline),
+            rail: page.is_multiple_of(3),
             scroll: Scroll::Wrapped,
             spread: Spread::Even,
         };

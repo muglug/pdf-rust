@@ -2,15 +2,15 @@
 
 use std::cell::{Cell, RefCell, RefMut};
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use pdf_core::{
-    Action, Attachment, DestKind, Destination, Document, Info, InitialView, Layer, LayerChange,
-    NamedAction, OpenError, OutlineItem, PageLayout, Rect, Region, Rotation, SearchText, SetLayers,
-    SidebarMode,
+    Action, Attachment, DestKind, Destination, Document, Info, InitialView, LayerChange,
+    NamedAction, OpenError, PageLayout, Rect, Region, Rotation, SearchText, SetLayers, SidebarMode,
 };
 use rune::{
     FileDialogOptions, GesturePhase, LiveRegion, Pixels, PointerMode, PositionedText, ScrollPos,
@@ -56,9 +56,6 @@ const KEPT_CONTENTS: usize = 40;
 const SEARCH_AHEAD: usize = 32;
 pub const THUMB_WIDTH: f32 = 126.0;
 pub const THUMBS: &str = "thumbs";
-pub const OUTLINE: &str = "outline";
-pub const ATTACHMENTS: &str = "attachments";
-pub const LAYERS: &str = "layers";
 
 /// A page that takes longer than this to draw isn't drawn again at each step of zooming, only
 /// once that has [settled](SETTLE).
@@ -75,26 +72,6 @@ const WAKE_ZOOM: WakeKey = WakeKey::new(1);
 const WAKE_BUSY: WakeKey = WakeKey::new(2);
 const WAKE_POINTER: WakeKey = WakeKey::new(3);
 const WAKE_SAVE: WakeKey = WakeKey::new(4);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Panel {
-    Thumbnails,
-    Outline,
-    Attachments,
-    Layers,
-}
-
-impl Panel {
-    /// The key of what scrolls in it.
-    pub fn list(self) -> &'static str {
-        match self {
-            Self::Thumbnails => THUMBS,
-            Self::Outline => OUTLINE,
-            Self::Attachments => ATTACHMENTS,
-            Self::Layers => LAYERS,
-        }
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Popup {
@@ -137,8 +114,8 @@ pub struct Viewer {
     pub notice: Option<String>,
     pub password: Option<PasswordPrompt>,
 
-    pub panel: Option<Panel>,
-    pub panel_width: f32,
+    /// Whether the thumbnails show, at the left.
+    pub rail: bool,
     pub popup: Option<Popup>,
     pub zoom_menu: bool,
     pub zoom: Zoom,
@@ -170,20 +147,18 @@ pub struct Viewer {
     blank_since: Option<Instant>,
     /// It has been long enough to say so.
     pub loading: bool,
-    thumbs_in_view: Vec<usize>,
+    thumbs_in_view: Range<usize>,
     /// Offset and height of the thumbnail list.
     pub thumbs_scroll: [f32; 2],
-    /// Offset and height of the outline.
-    pub outline_scroll: [f32; 2],
     /// Whether to scroll by trackpad ourselves, as Preview does.
     pub glides: bool,
     pub glide: Glide,
-    /// That of the list in the side panel, and where that list is.
+    /// That of the thumbnails, and where they are.
     pub side_glide: Glide,
     side_at: ScrollPos,
     /// Noted by the view, which is what can ask for it.
     pub reduced_motion: Cell<bool>,
-    /// The scroll bars of the pages, down and across, and of the side panel.
+    /// The scroll bars of the pages, down and across, and of the thumbnails.
     bars: RefCell<[Bar; 3]>,
     pub bar_look: Cell<bars::Look>,
     /// The room at the right and below that scroll bars need, and what they had when the size of
@@ -241,20 +216,13 @@ pub struct Open {
     pub labels: Option<Vec<String>>,
     /// The language it's in, for screen readers to pronounce it right.
     pub lang: Option<String>,
-    pub outline: Vec<OutlineItem>,
-    /// Outline items whose open state the user flipped, by their path of indices.
-    pub toggled: HashSet<Vec<usize>>,
     pub attachments: Vec<Attachment>,
     /// The attachments need a password that hasn't been given yet.
     pub locked: bool,
-    pub layers: Vec<Layer>,
     pub shown_layers: HashSet<LayerId>,
-    first_layers: HashSet<LayerId>,
     /// Those the user has switched, which are to be printed as they are.
     switched_layers: HashSet<LayerId>,
     radio_groups: Vec<Vec<LayerId>>,
-    /// The outline item for the page in view, when last asked for.
-    pub outline_at: Option<Vec<usize>>,
 
     pub layout: Layout,
     pub current: usize,
@@ -401,8 +369,7 @@ impl Viewer {
             save_at: None,
             notice: None,
             password: None,
-            panel: None,
-            panel_width: 200.0,
+            rail: true,
             popup: None,
             zoom_menu: false,
             zoom: Zoom::Auto,
@@ -426,9 +393,8 @@ impl Viewer {
             zoomed: None,
             blank_since: None,
             loading: false,
-            thumbs_in_view: Vec::new(),
+            thumbs_in_view: 0..0,
             thumbs_scroll: [0.0; 2],
-            outline_scroll: [0.0; 2],
             glides: glide::is_needed(),
             glide: Glide::new(),
             side_glide: Glide::new(),
@@ -546,9 +512,7 @@ impl Viewer {
             view,
             labels,
             lang,
-            outline,
             attachments,
-            layers,
             visible_layers,
             radio_groups,
             fingerprint,
@@ -564,8 +528,7 @@ impl Viewer {
         self.unlocking = None;
         self.zoomed = None;
         self.find.clear_results();
-        self.thumbs_in_view.clear();
-        self.outline_scroll = [0.0; 2];
+        self.thumbs_in_view = 0..0;
         self.glide.stop();
         self.side_glide.stop();
         self.ticket = self.next_ticket();
@@ -574,19 +537,14 @@ impl Viewer {
         self.doc = Some(Open {
             labels,
             lang,
-            outline,
             locked: doc.attachments_locked(),
             attachments,
-            layers,
-            first_layers: visible_layers.clone(),
             shown_layers: visible_layers,
             switched_layers: HashSet::new(),
             radio_groups,
-            outline_at: None,
             name,
             info,
             fingerprint,
-            toggled: HashSet::new(),
             layout: Layout::default(),
             current: 0,
             followed: 0,
@@ -625,12 +583,11 @@ impl Viewer {
             .places
             .as_deref()
             .and_then(|file| places::load(file, &open.fingerprint));
-        let panel_was_open = self.panel.is_some();
-        let panel = if let Some(left) = &self.left {
+        if let Some(left) = &self.left {
             (self.zoom, self.rotation) = (left.zoom, left.rotation);
             (self.scroll, self.spread) = (left.scroll, left.spread);
             open.start = Some(Start::Back(left.place));
-            left.panel
+            self.show_rail(left.rail);
         } else {
             (self.zoom, self.rotation) = (Zoom::Auto, Rotation::None);
             // Whatever the layout, pages scroll. A reader who only has one page to scroll could
@@ -643,30 +600,15 @@ impl Viewer {
             };
             let top = Destination { page: 0, kind: TOP };
             open.start = Some(Start::At(view.destination.unwrap_or(top)));
-            match view.sidebar {
-                SidebarMode::Outline => Some(Panel::Outline),
-                SidebarMode::Thumbnails => Some(Panel::Thumbnails),
-                SidebarMode::Attachments => Some(Panel::Attachments),
-                SidebarMode::Layers => Some(Panel::Layers),
-                // Keep the user's sidebar open.
-                SidebarMode::Closed => panel_was_open.then_some(Panel::Thumbnails),
+            // Else as the reader has it.
+            if view.sidebar != SidebarMode::Closed {
+                self.show_rail(true);
             }
-        };
-        let is_empty = match panel {
-            None | Some(Panel::Thumbnails) => false,
-            Some(Panel::Outline) => open.outline.is_empty(),
-            Some(Panel::Attachments) => open.attachments.is_empty(),
-            Some(Panel::Layers) => open.layers.is_empty(),
-        };
-        self.show_panel(if is_empty {
-            panel_was_open.then_some(Panel::Thumbnails)
-        } else {
-            panel
-        });
+        }
     }
 
-    pub fn show_panel(&mut self, panel: Option<Panel>) {
-        self.panel = panel;
+    pub fn show_rail(&mut self, show: bool) {
+        self.rail = show;
         self.follow_thumbs = true;
         self.side_glide.stop();
         self.side_at = ScrollPos::default();
@@ -790,7 +732,7 @@ impl Viewer {
             place,
             zoom,
             rotation: self.rotation,
-            panel: self.panel,
+            rail: self.rail,
             scroll,
             spread,
         })
@@ -928,12 +870,10 @@ impl Viewer {
         taken.is_some()
     }
 
-    /// The same for the list in the side panel.
-    pub fn wheel_over_side(&mut self, key: &'static str, e: &WheelEvent, tx: &mut Tx) -> bool {
+    /// The same for the thumbnails.
+    pub fn wheel_over_thumbs(&mut self, e: &WheelEvent, tx: &mut Tx) -> bool {
         if !self.glides {
-            if key == THUMBS {
-                self.thumbs_swipe_begins(e, tx);
-            }
+            self.thumbs_swipe_begins(e, tx);
             return false;
         }
         let at = &self.side_at;
@@ -941,20 +881,11 @@ impl Viewer {
         let place = (at.offset, at.max, at.viewport);
         let taken = follow(&mut self.side_glide, e, place, tx);
         if taken == Some(true) {
-            tx.scroll_to_instant(key, 0.0, self.side_glide.offset()[1]);
+            tx.scroll_to_instant(THUMBS, 0.0, self.side_glide.offset()[1]);
         }
         self.follow_bars(Some(tx.clock()));
         tx.live_only();
         taken.is_some()
-    }
-
-    /// The list in the side panel scrolled or changed size.
-    pub fn side_scrolled(&mut self, at: ScrollPos, now: f64) {
-        if at.source == ScrollSource::Direct {
-            self.side_glide.stop();
-        }
-        self.side_at = at;
-        self.follow_bars(Some(now));
     }
 
     // Scroll bars
@@ -972,7 +903,7 @@ impl Viewer {
         }
     }
 
-    /// The room for the one in the side panel, which is there even when nothing overflows.
+    /// The room for that of the thumbnails, which is there even when nothing overflows.
     pub fn side_room(&self) -> f32 {
         if self.bar_look.get().over {
             0.0
@@ -1028,11 +959,9 @@ impl Viewer {
         match (of, go) {
             (Of::Side, _) => {
                 self.side_glide.stop();
-                if let Some(panel) = self.panel {
-                    match go {
-                        Go::To(y) => tx.scroll_to_instant(panel.list(), 0.0, y),
-                        Go::Page(by) => tx.scroll_page(panel.list(), by),
-                    }
+                match go {
+                    Go::To(y) => tx.scroll_to_instant(THUMBS, 0.0, y),
+                    Go::Page(by) => tx.scroll_page(THUMBS, by),
                 }
                 tx.live_only();
             }
@@ -1054,10 +983,10 @@ impl Viewer {
     }
 
     pub fn wheel_over_bar(&mut self, of: Of, e: &WheelEvent, tx: &mut Tx) -> bool {
-        match (of, self.panel) {
-            (Of::Side, Some(panel)) => self.wheel_over_side(panel.list(), e, tx),
-            (Of::Side, None) => false,
-            _ => self.wheel_over_pages(e, tx),
+        if of == Of::Side {
+            self.wheel_over_thumbs(e, tx)
+        } else {
+            self.wheel_over_pages(e, tx)
         }
     }
 
@@ -1076,10 +1005,8 @@ impl Viewer {
             let from = self.side_glide.offset();
             self.side_glide.step(now);
             let to = self.side_glide.offset();
-            if let Some(panel) = self.panel
-                && to != from
-            {
-                tx.scroll_to_instant(panel.list(), 0.0, to[1]);
+            if self.rail && to != from {
+                tx.scroll_to_instant(THUMBS, 0.0, to[1]);
             }
         }
         if self.glide.is_moving() || self.side_glide.is_moving() {
@@ -1235,7 +1162,7 @@ impl Viewer {
 
     /// Scrolls the thumbnails so that the current page's is among them.
     fn follow_thumb(&mut self, tx: &mut Tx) {
-        if self.panel != Some(Panel::Thumbnails) {
+        if !self.rail {
             return;
         }
         let [top, height] = self.thumbs_scroll;
@@ -1244,8 +1171,7 @@ impl Viewer {
             return;
         };
         let rows = sidebar::ThumbRows::new(self, open);
-        let row = open.current / rows.across;
-        let (from, size) = (rows.tops[row], rows.heights[row]);
+        let (from, size) = (rows.tops[open.current], rows.heights[open.current]);
         // Leave part of the next one showing.
         let margin = (size / 3.0).min(((height - size) / 2.0).max(0.0));
         let to = if from < top {
@@ -1275,14 +1201,18 @@ impl Viewer {
 
     /// The thumbnail list scrolled or changed size.
     pub fn thumbs_scrolled(&mut self, at: ScrollPos, tx: &mut Tx) {
-        self.side_scrolled(at, tx.clock());
+        if at.source == ScrollSource::Direct {
+            self.side_glide.stop();
+        }
+        self.side_at = at;
+        self.follow_bars(Some(tx.clock()));
         self.thumbs_scroll = [at.offset[1], at.viewport[1]];
         if std::mem::take(&mut self.follow_thumbs) {
             self.follow_thumb(tx);
         }
         let [top, height] = self.thumbs_scroll;
         let Some(open) = &self.doc else { return };
-        let pages = sidebar::ThumbRows::new(self, open).pages_within(top, top + height);
+        let pages = sidebar::ThumbRows::new(self, open).within(top, top + height);
         if self.thumbs_in_view != pages {
             self.thumbs_in_view = pages;
             self.request_work();
@@ -1424,11 +1354,8 @@ impl Viewer {
                 jobs.push(Job::Page(shot));
             }
         }
-        let thumbs = self
-            .thumbs_in_view
-            .iter()
-            .filter(|_| self.panel == Some(Panel::Thumbnails));
-        for &page in thumbs {
+        let thumbs = self.thumbs_in_view.clone().filter(|_| self.rail);
+        for page in thumbs {
             let shot = self.thumb_shot(page);
             if !has(&open.thumbs, shot) {
                 jobs.push(Job::Thumbnail(shot));
@@ -2080,13 +2007,6 @@ impl Viewer {
         tx.announce(format!("Caret browsing {state}"), LiveRegion::Polite);
     }
 
-    pub fn toggle_layer(&mut self, layer: LayerId) {
-        self.set_layers(&SetLayers {
-            changes: vec![(LayerChange::Toggle, layer)],
-            keep_radio_groups: true,
-        });
-    }
-
     /// As `setOCGState` of pdf.js's `src/display/optional_content_config.js`.
     fn set_layers(&mut self, to: &SetLayers) {
         let Some(open) = &mut self.doc else { return };
@@ -2110,20 +2030,6 @@ impl Viewer {
         }
         open.switched_layers
             .extend(layers.symmetric_difference(&open.shown_layers));
-        self.show_layers(layers);
-    }
-
-    pub fn can_reset_layers(&self) -> bool {
-        self.doc
-            .as_ref()
-            .is_some_and(|d| d.shown_layers != d.first_layers)
-    }
-
-    /// Goes back to the layers the document showed at first.
-    pub fn reset_layers(&mut self) {
-        let Some(open) = &mut self.doc else { return };
-        open.switched_layers.clear();
-        let layers = open.first_layers.clone();
         self.show_layers(layers);
     }
 
@@ -2166,91 +2072,6 @@ impl Viewer {
         let current = open.current;
         self.find.refresh(current);
         self.request_work();
-    }
-
-    // The outline
-
-    /// Whether the children of an outline item show.
-    pub fn is_expanded(open: &Open, path: &[usize], item: &OutlineItem) -> bool {
-        item.open != open.toggled.contains(path)
-    }
-
-    /// Expands or collapses an outline item, or everything under it as well.
-    pub fn toggle_outline(&mut self, path: &[usize], all: bool) {
-        let Some(open) = &mut self.doc else { return };
-        let Some(item) = item_at(&open.outline, path) else {
-            return;
-        };
-        let to = !Self::is_expanded(open, path, item);
-        let mut flips = HashSet::new();
-        if all {
-            expand(item, &mut path.to_vec(), to, &mut flips);
-            open.toggled.retain(|p| !p.starts_with(path));
-        } else if item.open != to {
-            flips.insert(path.to_vec());
-        }
-        open.toggled.remove(path);
-        open.toggled.extend(flips);
-    }
-
-    /// Expands or collapses the whole outline.
-    pub fn expand_outline(&mut self, to: bool) {
-        let Some(open) = &mut self.doc else { return };
-        let mut flips = HashSet::new();
-        for (i, item) in open.outline.iter().enumerate() {
-            expand(item, &mut vec![i], to, &mut flips);
-        }
-        open.toggled = flips;
-    }
-
-    /// Finds the outline item that the page in view belongs to: the first of those that lead to
-    /// the nearest page not after it.
-    pub fn find_in_outline(&mut self, tx: &mut Tx) {
-        let Some(open) = &mut self.doc else { return };
-        let mut best: Option<(usize, Vec<usize>)> = None;
-        let mut level: Vec<(Vec<usize>, &OutlineItem)> = open
-            .outline
-            .iter()
-            .enumerate()
-            .map(|(i, item)| (vec![i], item))
-            .collect();
-        while !level.is_empty() {
-            for (path, item) in &level {
-                if let Some(Action::GoTo(to)) = &item.action
-                    && to.page <= open.current
-                    && best.as_ref().is_none_or(|(page, _)| to.page > *page)
-                {
-                    best = Some((to.page, path.clone()));
-                }
-            }
-            level = level
-                .iter()
-                .flat_map(|(path, item)| {
-                    let children = item.children.iter().enumerate();
-                    children.map(|(i, child)| ([&path[..], &[i]].concat(), child))
-                })
-                .collect();
-        }
-        let Some((_, path)) = best else { return };
-        for depth in 1..path.len() {
-            let above = &path[..depth];
-            let shut = item_at(&open.outline, above)
-                .is_some_and(|item| !Self::is_expanded(open, above, item));
-            // Its state is the other way round from now on.
-            if shut && !open.toggled.remove(above) {
-                open.toggled.insert(above.to_vec());
-            }
-        }
-        let row = sidebar::outline_rows(open)
-            .iter()
-            .position(|r| r.path == path);
-        open.outline_at = Some(path);
-        let [top, height] = self.outline_scroll;
-        let y = row.unwrap_or(0) as f32 * sidebar::ROW;
-        if y < top || y + sidebar::ROW > top + height {
-            self.side_glide.stop();
-            tx.scroll_to_instant(OUTLINE, 0.0, (y - height / 3.0).max(0.0));
-        }
     }
 
     // Selecting and copying
@@ -2412,29 +2233,6 @@ impl Viewer {
 impl Drop for Viewer {
     fn drop(&mut self) {
         self.pool.close();
-    }
-}
-
-fn item_at<'a>(items: &'a [OutlineItem], path: &[usize]) -> Option<&'a OutlineItem> {
-    let (last, above) = path.split_last()?;
-    let items = above
-        .iter()
-        .try_fold(items, |items, i| Some(&items.get(*i)?.children[..]))?;
-    items.get(*last)
-}
-
-/// Notes which items have to be flipped for an item and all under it to be expanded, or not.
-fn expand(item: &OutlineItem, path: &mut Vec<usize>, to: bool, flips: &mut HashSet<Vec<usize>>) {
-    if item.children.is_empty() {
-        return;
-    }
-    if item.open != to {
-        flips.insert(path.clone());
-    }
-    for (i, child) in item.children.iter().enumerate() {
-        path.push(i);
-        expand(child, path, to, flips);
-        path.pop();
     }
 }
 

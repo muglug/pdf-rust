@@ -5,15 +5,16 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use pdf_core::Rotation;
+use pdf_core::{Action, LayerChange, Rotation, SetLayers};
 use rune::a11y::Role;
 use rune::{
     Color, Env, GesturePhase, Key, KeyEvent, Mods, PhysicalInput, Runtime, ScrollBars,
     SystemContrast, WheelEvent,
 };
 
-use crate::app::{ColorChoice, FIND_INPUT, Open, PAGE_INPUT, PAGES, Panel, Viewer};
+use crate::app::{ColorChoice, FIND_INPUT, Open, PAGE_INPUT, PAGES, Viewer};
 use crate::layout::{Scroll, Spread, Zoom};
+use crate::worker::LayerId;
 
 struct Window {
     rt: Runtime<Viewer>,
@@ -31,6 +32,7 @@ impl Window {
         let mut window = Self { rt };
         // As on systems that do the coasting. The tests of our own turn it on.
         window.rt.state.glides = false;
+        window.rt.state.rail = false;
         window.frames(2);
         window
     }
@@ -511,9 +513,10 @@ fn a_password_is_asked_for_until_it_is_right() {
 fn an_encrypted_attachment_asks_for_its_password_when_saved() {
     let mut w = Window::open("auth-event-ef-open.pdf");
     assert!(w.rt.state.password.is_none());
-    w.rt.state.panel = Some(Panel::Attachments);
-    w.command('=');
-    w.click("attachment-0");
+    let file = w.doc().attachments[0].clone();
+    w.rt.state.save_attachment(&file, &mut rune::Tx::default());
+    w.rt.invalidate();
+    w.frames(2);
     assert!(w.has("password-input"));
     w.type_text("no");
     w.key(Key::Enter, Mods::default());
@@ -543,6 +546,16 @@ fn a_damaged_file_leaves_the_open_document_alone() {
     });
 }
 
+/// As a link in the document can.
+fn toggle_layer(w: &mut Window, layer: LayerId) {
+    let to = SetLayers {
+        changes: vec![(LayerChange::Toggle, layer)],
+        keep_radio_groups: true,
+    };
+    w.rt.state
+        .follow(&Action::SetLayers(to), &mut rune::Tx::default());
+}
+
 #[test]
 fn hiding_a_layer_redraws_the_page_and_drops_its_text() {
     let mut w = Window::open("issue269_2.pdf");
@@ -555,18 +568,12 @@ fn hiding_a_layer_redraws_the_page_and_drops_its_text() {
             .count()
     };
     let text = count(&w);
-    let hidden =
-        w.rt.state
-            .doc
-            .as_ref()
-            .unwrap()
-            .layers
-            .iter()
-            .filter(|l| !l.visible);
+    let layers = w.doc().doc.layers();
+    let hidden = layers.iter().filter(|l| !l.visible);
     let ids: Vec<_> = hidden.filter_map(|l| l.id).collect();
     assert!(!ids.is_empty());
     for id in ids {
-        w.rt.state.toggle_layer(id);
+        toggle_layer(&mut w, id);
     }
     w.until("the text of the layers just shown", |s| {
         let open = s.doc.as_ref().unwrap();
@@ -576,29 +583,15 @@ fn hiding_a_layer_redraws_the_page_and_drops_its_text() {
 }
 
 #[test]
-fn every_sidebar_panel_opens() {
+fn the_rail_of_thumbnails_opens_and_leads_to_pages() {
     let mut w = Window::open("tracemonkey.pdf");
     w.click("sidebar-toggle");
-    assert_eq!(w.rt.state.panel, Some(Panel::Thumbnails));
+    assert!(w.rt.state.rail);
     w.until("thumbnails", |s| s.doc.as_ref().unwrap().thumbs.len() >= 3);
     w.click("thumb-2");
     assert_eq!(w.rt.state.current(), 2);
     w.click("sidebar-toggle");
-    assert_eq!(w.rt.state.panel, None);
-}
-
-#[test]
-fn an_outline_item_leads_to_its_page() {
-    let mut w = Window::open("nested_outline.pdf");
-    w.click("sidebar-toggle");
-    assert_eq!(w.rt.state.panel, Some(Panel::Outline));
-    // Closing and opening an item hides and shows what's under it.
-    let shown = w.has("outline-0.0");
-    w.click("outline-toggle-0");
-    assert_eq!(w.has("outline-0.0"), !shown);
-    w.click("outline-2");
-    assert!(w.rt.state.current() > 0);
-    assert!(w.rt.state.can_go(-1));
+    assert!(!w.rt.state.rail && !w.has("rail"));
 }
 
 #[test]
@@ -855,10 +848,10 @@ fn giving_up_on_a_password_leaves_the_open_document_working() {
 #[test]
 fn a_failed_opening_keeps_the_layers_as_they_were() {
     let mut w = Window::open("issue269_2.pdf");
-    let all: Vec<_> = w.doc().layers.iter().filter_map(|l| l.id).collect();
+    let all: Vec<_> = w.doc().doc.layers().iter().filter_map(|l| l.id).collect();
     let shown = w.doc().shown_layers.clone();
     for id in all.into_iter().filter(|id| !shown.contains(id)) {
-        w.rt.state.toggle_layer(id);
+        toggle_layer(&mut w, id);
     }
     let before = w.doc().pages[&0].contents.text.text().len();
     let changed = move |s: &Viewer| {
@@ -874,11 +867,6 @@ fn a_failed_opening_keeps_the_layers_as_they_were() {
     });
     w.frames(20);
     assert!(changed(&w.rt.state));
-    // And there's a way back.
-    assert!(w.rt.state.can_reset_layers());
-    w.rt.state.reset_layers();
-    w.until("the first layers", move |s| !changed(s));
-    assert_eq!(w.doc().shown_layers, shown);
 }
 
 #[test]
@@ -894,8 +882,8 @@ fn links_and_the_search_outlive_a_change_of_layers() {
     w.until("the search", |s| {
         !s.find.is_searching() && s.find.count().0 > 0
     });
-    let id = w.doc().layers.iter().find_map(|l| l.id).unwrap();
-    w.rt.state.toggle_layer(id);
+    let id = w.doc().doc.layers().iter().find_map(|l| l.id).unwrap();
+    toggle_layer(&mut w, id);
     w.until("the other layers", |s| {
         s.doc.as_ref().unwrap().words.is_empty()
     });
@@ -1020,49 +1008,7 @@ fn thumbnails_follow_the_page_in_view() {
 }
 
 #[test]
-fn the_outline_opens_closes_and_shows_the_place() {
-    let items = [
-        "<< /First 11 0 R /Last 12 0 R >>",
-        "<< /Title (One) /Dest [100 0 R /Fit] /First 13 0 R /Last 13 0 R /Count -1 /Next 12 0 R >>",
-        "<< /Title (Two) /Dest [105 0 R /Fit] >>",
-        "<< /Title (Deep) /Dest [102 0 R /Fit] /First 14 0 R /Last 14 0 R /Count -1 >>",
-        "<< /Title (Deeper) /Dest [103 0 R /Fit] >>",
-    ];
-    let path = made(
-        "outline",
-        8,
-        "/PageMode /UseOutlines /Outlines 10 0 R",
-        "",
-        &items,
-    );
-    let mut w = Window::empty();
-    w.rt.state.open_path(&path);
-    w.until("the document", |s| s.doc.is_some());
-    std::fs::remove_file(path).unwrap();
-    w.frames(3);
-    assert_eq!(w.rt.state.panel, Some(Panel::Outline));
-    assert!(w.has("outline-1") && !w.has("outline-0.0"));
-    w.rt.state.go_to_page(4, &mut rune::Tx::default());
-    w.click("outline-current");
-    // The nearest item before the page, for which others had to open.
-    assert_eq!(w.doc().outline_at.as_deref(), Some(&[0, 0, 0][..]));
-    assert!(w.has("outline-0.0.0"));
-    w.click("Collapse All");
-    assert!(!w.has("outline-0.0"));
-    w.click("Expand All");
-    assert!(w.has("outline-0.0.0"));
-    // With Shift, all that is under it closes as well.
-    let arrow = w.rt.elements().into_iter();
-    let mut arrow = arrow.filter(|e| e.key.as_deref() == Some("outline-toggle-0"));
-    let [x, y, width, height] = arrow.next().unwrap().rect;
-    w.click_at(x + width / 2.0, y + height / 2.0, true);
-    w.frames(2);
-    w.click("outline-toggle-0");
-    assert!(w.has("outline-0.0") && !w.has("outline-0.0.0"));
-}
-
-#[test]
-fn a_file_on_a_page_can_be_saved_from_the_page_and_the_panel() {
+fn a_file_on_a_page_can_be_saved_from_there() {
     let w = Window::open("annotation-fileattachment.pdf");
     assert!(w.has("file-0"));
     let names: Vec<&str> = w.doc().attachments.iter().map(|a| &a.name[..]).collect();
@@ -1121,7 +1067,7 @@ fn a_document_opens_where_it_was_left() {
         (s.current(), s.scale, s.rotation),
         (5, scale, Rotation::Quarter)
     );
-    assert_eq!(s.panel, Some(Panel::Thumbnails));
+    assert!(s.rail);
     assert!(
         (s.offset[1] - offset[1]).abs() < 2.0,
         "{:?} {offset:?}",
@@ -1372,7 +1318,7 @@ fn a_zoom_ends_a_coast() {
 }
 
 #[test]
-fn the_side_panel_coasts_and_stretches() {
+fn the_thumbnails_coast_and_stretch() {
     let mut w = gliding("tracemonkey.pdf");
     w.key(Key::Function(4), Mods::default());
     w.frames(30);
@@ -1699,7 +1645,7 @@ fn a_scroll_bar_below_shows_when_pages_are_wider_than_the_window() {
 }
 
 #[test]
-fn the_side_panel_has_a_scroll_bar_and_a_presentation_none() {
+fn the_rail_has_a_scroll_bar_and_a_presentation_none() {
     let mut w = with_bars("tracemonkey.pdf", ScrollBars::Always);
     w.key(Key::Function(4), Mods::default());
     w.frames(30);
@@ -1709,11 +1655,6 @@ fn the_side_panel_has_a_scroll_bar_and_a_presentation_none() {
     w.frames(30);
     assert!(w.rt.state.thumbs_scroll[0] > 300.0);
     assert_eq!(w.rt.state.offset, pages);
-    // The next list is its own.
-    w.rt.state.show_panel(Some(Panel::Layers));
-    w.rt.invalidate();
-    w.frames(30);
-    assert!(thumb(&w, "side-area", "scroll-bar").is_none());
 
     w.present();
     w.frames(30);
