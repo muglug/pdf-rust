@@ -6,6 +6,10 @@ PDF.js is community-driven and supported by Mozilla. Our goal is to
 create a general-purpose, web standards-based platform for parsing and
 rendering PDFs.
 
+## Rust port
+
+This fork has a read-only port of the viewer to Rust, in [`crates/`](crates/README.md).
+
 ## Contributing
 
 PDF.js is an open source project and always looking for more contributors. To

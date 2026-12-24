@@ -1,0 +1,440 @@
+//! Drives the whole interface without a window, on pdf.js's own test documents.
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use pdf_core::Rotation;
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
+
+use crate::app::{FIND_INPUT, PAGE_INPUT, Panel, Viewer};
+use crate::layout::{Scroll, Spread, Zoom};
+
+struct Window {
+    rt: Runtime<Viewer>,
+    time: f64,
+}
+
+fn pdf(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../test/pdfs")
+        .join(name)
+}
+
+impl Window {
+    fn empty() -> Self {
+        let rt = crate::viewer().headless_runtime((1100.0, 800.0), Env::default());
+        let mut window = Self { rt, time: 0.0 };
+        window.frames(2);
+        window
+    }
+
+    /// Opens a document and waits until its first page can be used.
+    fn open(name: &str) -> Self {
+        let mut window = Self::empty();
+        window.rt.state.open_path(&pdf(name));
+        window.until("the first page", |s| {
+            s.doc
+                .as_ref()
+                .is_some_and(|d| d.pages.contains_key(&0) && d.drawn.contains_key(&0))
+        });
+        window.frames(2);
+        window
+    }
+
+    fn frames(&mut self, count: usize) {
+        for _ in 0..count {
+            self.time += 1.0 / 60.0;
+            self.rt.frame(self.time);
+        }
+    }
+
+    fn until(&mut self, what: &str, done: impl Fn(&Viewer) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !done(&self.rt.state) {
+            assert!(Instant::now() < deadline, "gave up waiting for {what}");
+            std::thread::sleep(Duration::from_millis(2));
+            self.frames(1);
+        }
+    }
+
+    fn click(&mut self, key: &str) {
+        self.rt.click(key);
+        self.frames(2);
+    }
+
+    fn key(&mut self, key: Key, mods: Mods) {
+        self.rt.key(KeyEvent { key, mods });
+        self.frames(2);
+    }
+
+    fn command(&mut self, c: char) {
+        let mac = cfg!(target_os = "macos");
+        self.key(
+            Key::Command(c),
+            Mods {
+                cmd: true,
+                logo: mac,
+                ctrl: !mac,
+                ..Mods::default()
+            },
+        );
+    }
+
+    fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.key(Key::Text(c.to_string()), Mods::default());
+        }
+    }
+
+    /// Where some text on a mounted page is in the window, as `[x, y, w, h]`.
+    fn text_at(&self, page: usize, needle: &str) -> [f32; 4] {
+        let s = &self.rt.state;
+        let open = s.doc.as_ref().unwrap();
+        let text = &open.pages[&page].contents.text;
+        let at = text
+            .text()
+            .find(needle)
+            .unwrap_or_else(|| panic!("no {needle:?} on {page}"));
+        let start = text.text()[..at].chars().count();
+        let rect = text.range_rects(start..start + needle.chars().count())[0];
+        let [x, y, w, h] = s.on_page(page, rect);
+        let [px, py, ..] = open.layout.pages[page].unwrap();
+        let origin = self
+            .rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("pages"));
+        let [ox, oy, ..] = origin.unwrap().rect;
+        [ox + px + x - s.offset[0], oy + py + y - s.offset[1], w, h]
+    }
+
+    fn drag(&mut self, from: (f32, f32), to: (f32, f32)) {
+        self.rt.pointer_move(from.0, from.1);
+        self.rt.pointer_down(from.0, from.1);
+        self.frames(1);
+        for i in 1..=4 {
+            let t = i as f32 / 4.0;
+            self.rt
+                .pointer_move(from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            self.frames(1);
+        }
+        self.rt.pointer_up(to.0, to.1);
+        self.frames(2);
+    }
+
+    fn has(&self, key: &str) -> bool {
+        self.rt.find(key).is_some()
+    }
+}
+
+#[test]
+fn opens_a_document_and_shows_it() {
+    let w = Window::open("tracemonkey.pdf");
+    let s = &w.rt.state;
+    assert_eq!((s.page_count(), s.current()), (14, 0));
+    assert_eq!(s.scale, 1.25);
+    // Only pages near the window are in the tree.
+    assert!(w.has("page-0") && !w.has("page-9"));
+}
+
+#[test]
+fn dragging_selects_text_and_double_click_a_word() {
+    let mut w = Window::open("tracemonkey.pdf");
+    let [x, y, width, h] = w.text_at(0, "Mozilla Corporation");
+    w.drag((x + 1.0, y + h / 2.0), (x + width - 1.0, y + h / 2.0));
+    assert_eq!(w.rt.selected_text().as_deref(), Some("Mozilla Corporation"));
+    assert_eq!(w.rt.state.doc.as_ref().unwrap().selection, Some((0, 0)));
+
+    let [x, y, _, h] = w.text_at(0, "brendan");
+    for _ in 0..2 {
+        w.rt.pointer_down(x + 5.0, y + h / 2.0);
+        w.rt.pointer_up(x + 5.0, y + h / 2.0);
+        w.frames(1);
+    }
+    assert_eq!(w.rt.selected_text().as_deref(), Some("brendan"));
+}
+
+#[test]
+fn a_selection_spans_lines_and_survives_scrolling_away() {
+    let mut w = Window::open("tracemonkey.pdf");
+    let [x, y, _, h] = w.text_at(0, "Trace-based");
+    let [x2, y2, w2, h2] = w.text_at(0, "Languages");
+    w.drag((x + 1.0, y + h / 2.0), (x2 + w2 - 1.0, y2 + h2 / 2.0));
+    let title = "Trace-based Just-in-Time Type Specialization for Dynamic\nLanguages";
+    assert_eq!(w.rt.selected_text().as_deref(), Some(title));
+    w.key(Key::End, Mods::default());
+    assert_eq!(w.rt.state.current(), 13);
+    assert_eq!(w.rt.selected_text().as_deref(), Some(title));
+}
+
+#[test]
+fn select_all_copies_pages_that_were_never_shown() {
+    let mut w = Window::open("tracemonkey.pdf");
+    let board = rune::clipboard::memory();
+    w.rt.use_clipboard(&board);
+    w.command('a');
+    assert!(w.rt.state.doc.as_ref().unwrap().all_selected);
+    w.command('c');
+    w.until("every page's text", |s| {
+        s.doc.as_ref().unwrap().pages.len() == 14
+    });
+    w.frames(2);
+    let copied = board
+        .content()
+        .expect("something was copied")
+        .text()
+        .to_owned();
+    assert!(copied.starts_with("Trace-based Just-in-Time"));
+    assert!(copied.contains("ACM Press"), "text from the last pages");
+}
+
+#[test]
+fn find_counts_highlights_and_moves_between_matches() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.command('f');
+    assert!(w.has(FIND_INPUT));
+    w.type_text("trace tree");
+    w.until("the search", |s| {
+        !s.find.is_searching() && s.find.count().0 > 0
+    });
+    let (at, total) = w.rt.state.find.count();
+    assert_eq!(at, 1);
+    // The number pdf.js finds; see `examples/find.rs` in pdf-core.
+    assert_eq!(total, 42);
+    let first = w.rt.state.find.current_match().unwrap();
+
+    // Enter moves on, and the page scrolls to keep the match in view.
+    for _ in 0..12 {
+        w.key(Key::Enter, Mods::default());
+    }
+    assert_eq!(w.rt.state.find.count().0, 13);
+    let (page, _) = w.rt.state.find.current_match().unwrap();
+    assert!(page > first.0);
+    let mounted = &w.rt.state.doc.as_ref().unwrap().mounted;
+    assert!(
+        mounted.contains(&page),
+        "page {page} is not among {mounted:?}"
+    );
+    assert!(
+        w.rt.state
+            .match_rects(page)
+            .iter()
+            .any(|(_, current)| *current)
+    );
+
+    w.key(
+        Key::Enter,
+        Mods {
+            shift: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(w.rt.state.find.count().0, 12);
+
+    w.click("find-All");
+    assert!(w.rt.state.match_rects(page).len() > 1);
+    w.click("find-Aa");
+    w.until("the new search", |s| !s.find.is_searching());
+    assert!(
+        w.rt.state.find.count().1 < total,
+        "matching case finds fewer"
+    );
+
+    w.key(Key::Escape, Mods::default());
+    assert!(!w.rt.state.find.open);
+}
+
+#[test]
+fn a_missing_phrase_is_reported() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.command('f');
+    w.type_text("xyzzy");
+    w.until("the search", |s| s.find.not_found);
+    assert!(w.has("find-status"));
+}
+
+#[test]
+fn typing_a_page_number_goes_there_and_back_returns() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.click(PAGE_INPUT);
+    w.command('a');
+    w.type_text("7");
+    w.key(Key::Enter, Mods::default());
+    assert_eq!(w.rt.state.current(), 6);
+    assert_eq!(w.rt.state.page_input.text, "7");
+    w.command('[');
+    assert_eq!(w.rt.state.current(), 0);
+    w.command(']');
+    assert_eq!(w.rt.state.current(), 6);
+}
+
+#[test]
+fn zooming_keeps_the_place() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.rt.state.zoom = Zoom::Auto;
+    w.click("next");
+    w.click("next");
+    assert_eq!(w.rt.state.current(), 2);
+    let before = w.rt.state.scale;
+    w.command('=');
+    w.command('=');
+    assert!(w.rt.state.scale > before);
+    assert_eq!(w.rt.state.current(), 2);
+    w.command('0');
+    assert_eq!((w.rt.state.scale, w.rt.state.current()), (before, 2));
+}
+
+#[test]
+fn far_in_only_the_part_in_view_is_drawn_sharply() {
+    let mut w = Window::open("tracemonkey.pdf");
+    for _ in 0..20 {
+        w.command('=');
+    }
+    assert!(w.rt.state.scale > 8.0);
+    w.until("the sharp part", |s| {
+        s.doc.as_ref().unwrap().details.contains_key(&0)
+    });
+    let open = w.rt.state.doc.as_ref().unwrap();
+    let region = open.details[&0].shot.region.unwrap();
+    assert!(
+        u32::from(region.width) < 3000 && u32::from(region.height) < 3000,
+        "{region:?}"
+    );
+}
+
+#[test]
+fn text_stays_selectable_when_rotated() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.key(Key::Text("r".into()), Mods::default());
+    assert_eq!(w.rt.state.rotation, Rotation::Quarter);
+    let [x, y, width, h] = w.text_at(0, "Mozilla Corporation");
+    assert!(h > width, "the line now runs down the page");
+    w.drag((x + width / 2.0, y + 1.0), (x + width / 2.0, y + h - 1.0));
+    assert_eq!(w.rt.selected_text().as_deref(), Some("Mozilla Corporation"));
+}
+
+#[test]
+fn scroll_and_spread_modes() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.rt.state.scroll = Scroll::Page;
+    w.key(Key::Text("n".into()), Mods::default());
+    assert_eq!(w.rt.state.current(), 1);
+    let shown = |w: &Window| w.rt.state.doc.as_ref().unwrap().mounted.clone();
+    assert_eq!(shown(&w), [1]);
+    w.rt.state.spread = Spread::Even;
+    w.key(Key::Text("n".into()), Mods::default());
+    assert_eq!(shown(&w), [3, 4]);
+}
+
+#[test]
+fn a_password_is_asked_for_until_it_is_right() {
+    let mut w = Window::empty();
+    w.rt.state.open_path(&pdf("issue6010_1.pdf"));
+    w.until("the prompt", |s| s.password.is_some());
+    w.frames(3);
+    w.type_text("no");
+    w.key(Key::Enter, Mods::default());
+    w.until("the second prompt", |s| {
+        s.password.as_ref().is_some_and(|p| p.wrong)
+    });
+    w.frames(3);
+    w.type_text("abc");
+    w.key(Key::Enter, Mods::default());
+    w.until("the document", |s| s.doc.is_some());
+    assert!(w.rt.state.password.is_none());
+}
+
+#[test]
+fn a_damaged_file_leaves_the_open_document_alone() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.rt.state.open_path(&pdf("poppler-85140-0.pdf"));
+    w.until("the message", |s| s.notice.is_some());
+    w.frames(2);
+    assert!(w.has("notice"));
+    assert_eq!(w.rt.state.page_count(), 14);
+    w.click("dismiss");
+    w.key(Key::End, Mods::default());
+    w.until("the last page", |s| {
+        s.doc.as_ref().unwrap().drawn.contains_key(&13)
+    });
+}
+
+#[test]
+fn hiding_a_layer_redraws_the_page_and_drops_its_text() {
+    let mut w = Window::open("issue269_2.pdf");
+    let count = |w: &Window| {
+        w.rt.state.doc.as_ref().unwrap().pages[&0]
+            .contents
+            .text
+            .text()
+            .chars()
+            .count()
+    };
+    let text = count(&w);
+    let hidden =
+        w.rt.state
+            .doc
+            .as_ref()
+            .unwrap()
+            .layers
+            .iter()
+            .filter(|l| !l.visible);
+    let ids: Vec<_> = hidden.filter_map(|l| l.id).collect();
+    assert!(!ids.is_empty());
+    for id in ids {
+        w.rt.state.toggle_layer(id);
+    }
+    w.until("the new page", |s| {
+        let open = s.doc.as_ref().unwrap();
+        open.pages.contains_key(&0) && open.drawn[&0].shot.scale > 0.0
+    });
+    assert!(count(&w) > text, "text of the layers just shown");
+}
+
+#[test]
+fn every_sidebar_panel_opens() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.click("sidebar-toggle");
+    assert_eq!(w.rt.state.panel, Some(Panel::Thumbnails));
+    w.until("thumbnails", |s| s.doc.as_ref().unwrap().thumbs.len() >= 3);
+    w.click("thumb-2");
+    assert_eq!(w.rt.state.current(), 2);
+    w.click("sidebar-toggle");
+    assert_eq!(w.rt.state.panel, None);
+}
+
+#[test]
+fn an_outline_item_leads_to_its_page() {
+    let mut w = Window::open("nested_outline.pdf");
+    w.click("sidebar-toggle");
+    assert_eq!(w.rt.state.panel, Some(Panel::Outline));
+    // Closing and opening an item hides and shows what's under it.
+    let shown = w.has("outline-0.0");
+    w.click("outline-toggle-0");
+    assert_eq!(w.has("outline-0.0"), !shown);
+    w.click("outline-2");
+    assert!(w.rt.state.current() > 0);
+    assert!(w.rt.state.can_go(-1));
+}
+
+#[test]
+fn presentation_mode_shows_one_page_and_restores_the_view() {
+    let mut w = Window::open("tracemonkey.pdf");
+    w.rt.state.spread = Spread::Odd;
+    w.rt.key(KeyEvent {
+        key: Key::Command('p'),
+        mods: Mods {
+            cmd: true,
+            alt: true,
+            logo: true,
+            ..Mods::default()
+        },
+    });
+    w.frames(2);
+    assert!(w.rt.state.presenting.is_some() && !w.has("toolbar"));
+    w.key(Key::Text(" ".into()), Mods::default());
+    assert_eq!(w.rt.state.current(), 1);
+    w.key(Key::Escape, Mods::default());
+    assert!(w.has("toolbar"));
+    assert_eq!((w.rt.state.spread, w.rt.state.current()), (Spread::Odd, 1));
+}

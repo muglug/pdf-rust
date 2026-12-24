@@ -1,0 +1,46 @@
+//! A read-only PDF viewer: pdf.js's, on the Rune UI framework.
+
+mod app;
+mod dialogs;
+mod find;
+mod icons;
+mod layout;
+mod menus;
+mod sidebar;
+#[cfg(test)]
+mod tests;
+mod view;
+mod worker;
+
+use std::path::Path;
+
+use rune::{App, AppSpec, Tx};
+
+use app::Viewer;
+
+fn main() {
+    viewer().run();
+}
+
+fn viewer() -> App<Viewer> {
+    let spec = AppSpec {
+        min_size: Some((560.0, 360.0)),
+        setup: Some(|s: &mut Viewer, waker| {
+            s.set_waker(waker);
+            if let Some(path) = rune::extra_args().first() {
+                s.open_path(Path::new(path));
+            }
+        }),
+        poll: Some(|s: &mut Viewer, _, tx: &mut Tx| s.poll(tx)),
+        on_key: Some(view::on_key),
+        ..AppSpec::new("PDF Viewer", (1100.0, 800.0), Viewer::new, view::view)
+    };
+    let app = App::new(spec)
+        .on_key_capture(view::on_key_capture)
+        .on_open_files(|s, files, _| {
+            if let Some(file) = files.first() {
+                s.open_path(file);
+            }
+        });
+    menus::install(app)
+}

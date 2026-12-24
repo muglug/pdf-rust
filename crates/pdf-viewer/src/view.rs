@@ -1,0 +1,828 @@
+//! The window: toolbar, pages, find bar and messages.
+
+use std::f32::consts::{FRAC_PI_2, PI};
+
+use pdf_core::{Action, Rotation};
+use rune::{
+    Color, Cursor, Cx, Drag, El, Key, LiveRegion, Phase, Shortcut, Tx, col, el, oklcha,
+    positioned_text, row, text,
+};
+use rune_kit::{
+    Button, ButtonVariant, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Select, TextInput,
+};
+
+use crate::app::{FIND_INPUT, Open, PAGE_INPUT, PAGES, Panel, Popup, THUMB_WIDTH, Viewer};
+use crate::find::Wrapped;
+use crate::icons;
+use crate::layout::{CSS_UNITS, Scroll, Spread, Zoom};
+use crate::{dialogs, sidebar};
+
+/// The highlight colours of pdf.js's `web/text_layer_builder.css`.
+fn match_color(current: bool) -> Color {
+    if current {
+        Color::srgba_u8(0, 100, 0, 90)
+    } else {
+        Color::srgba_u8(180, 0, 170, 64)
+    }
+}
+
+pub fn view(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
+    let k = Kit::neutral(cx.system_dark());
+    let mut layer = Vec::new();
+    let mut root = col().w_full().h_full().fill(k.c.page);
+    if s.presenting.is_some() {
+        root = root.fill(Color::srgb_u8(0, 0, 0)).child(pages(s, &k));
+    } else {
+        root = root.child(toolbar(s, &k, &mut layer));
+        let mut body = row().grow(1.0).min_h(0.0).w_full().items_stretch();
+        if let (Some(panel), Some(open)) = (s.panel, &s.doc) {
+            body = body.child(sidebar::view(s, open, panel, &k));
+        }
+        let mut main = el()
+            .key("main")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .fill(k.c.bg_deep);
+        main = main.child(if s.doc.is_some() {
+            pages(s, &k)
+        } else {
+            welcome(s, &k)
+        });
+        if s.find.open {
+            main = main.child(find_bar(s, &k).absolute(8.0, 8.0));
+        }
+        root = root.child(body.child(main));
+    }
+    if let Some(notice) = &s.notice {
+        root = root.child(notice_bar(notice, &k));
+    }
+    dialogs::view(s, &k, &mut layer);
+    root.on_drop_files(|s: &mut Viewer, files, _| {
+        if let Some(file) = files.first() {
+            s.open_path(file);
+        }
+    })
+    .accepts_extensions(&["pdf"])
+    .children(layer)
+}
+
+fn tool(icon: &'static rune::Icon, name: &str, shortcut: &str) -> IconButton {
+    let button = IconButton::new(icon)
+        .variant(IconButtonVariant::Ghost)
+        .label(name)
+        .help(name);
+    if shortcut.is_empty() {
+        button
+    } else {
+        button.shortcut(shortcut)
+    }
+}
+
+fn toolbar(s: &Viewer, k: &Kit, layer: &mut Vec<El>) -> El {
+    let none = s.doc.is_none();
+    let (page, count) = (s.current(), s.page_count());
+    let left = row()
+        .gap(4.0)
+        .center_y()
+        .child(
+            tool(&icons::SIDEBAR, "Toggle Sidebar", "F4")
+                .pressed(s.panel.is_some())
+                .disabled(none)
+                .on_press(toggle_sidebar)
+                .build(k)
+                .key("sidebar-toggle"),
+        )
+        .child(
+            tool(&icons::SEARCH, "Find in Document", "mod+f")
+                .pressed(s.find.open)
+                .disabled(none)
+                .on_press(|s: &mut Viewer, tx: &mut Tx| {
+                    if s.find.open {
+                        s.close_find(tx)
+                    } else {
+                        s.open_find(tx)
+                    }
+                })
+                .build(k)
+                .key("find-toggle"),
+        )
+        .child(
+            tool(&icons::UP, "Previous Page", "")
+                .disabled(none || page == 0)
+                .on_press(|s: &mut Viewer, tx: &mut Tx| _ = s.turn_page(-1, tx))
+                .build(k)
+                .key("previous"),
+        )
+        .child(
+            tool(&icons::DOWN, "Next Page", "")
+                .disabled(none || page + 1 >= count)
+                .on_press(|s: &mut Viewer, tx: &mut Tx| _ = s.turn_page(1, tx))
+                .build(k)
+                .key("next"),
+        )
+        .child(
+            TextInput::new(&s.page_input)
+                .label("Page")
+                .disabled(none)
+                .on_edit(|s: &mut Viewer| &mut s.page_input)
+                .on_submit(|s: &mut Viewer, tx: &mut Tx| s.go_to_typed_page(tx))
+                .width(Some(52.0))
+                .build(k)
+                .key(PAGE_INPUT),
+        )
+        .child(
+            text(if none {
+                String::new()
+            } else {
+                page_total(s, page, count)
+            })
+            .key("page-count")
+            .font(k.ty.ui)
+            .color(k.c.text_muted),
+        );
+
+    let scales = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0, 4.0];
+    let mut names: Vec<String> = ["Automatic Zoom", "Actual Size", "Page Fit", "Page Width"]
+        .map(String::from)
+        .to_vec();
+    names.extend(scales.iter().map(|z| percent(*z)));
+    let selected = match s.zoom {
+        Zoom::Auto => 0,
+        Zoom::PageFit => 2,
+        Zoom::PageWidth => 3,
+        Zoom::Scale(1.0) => 1,
+        _ => match scales.iter().position(|z| *z == s.scale) {
+            Some(i) => 4 + i,
+            None => {
+                names.push(percent(s.scale));
+                names.len() - 1
+            }
+        },
+    };
+    let zooms = Select::new("zoom", &names)
+        .current(Some(&names[selected]))
+        .label("Zoom")
+        .open(s.zoom_menu)
+        .on_toggle(|s: &mut Viewer| s.zoom_menu = !s.zoom_menu)
+        .on_close(|s: &mut Viewer| s.zoom_menu = false)
+        .on_choose(move |s: &mut Viewer, name, tx| {
+            s.zoom_menu = false;
+            let zoom = match name {
+                "Automatic Zoom" => Zoom::Auto,
+                "Actual Size" => Zoom::Scale(1.0),
+                "Page Fit" => Zoom::PageFit,
+                "Page Width" => Zoom::PageWidth,
+                _ => match scales.iter().find(|z| percent(**z) == name) {
+                    Some(z) => Zoom::Scale(*z),
+                    None => return,
+                },
+            };
+            s.set_zoom(zoom, None, tx);
+        })
+        .build(k, layer);
+    let middle = row()
+        .gap(4.0)
+        .center_y()
+        .child(
+            tool(&icons::MINUS, "Zoom Out", "mod+-")
+                .disabled(none)
+                .on_press(|s: &mut Viewer, tx: &mut Tx| s.zoom_by(-1, tx))
+                .build(k)
+                .key("zoom-out"),
+        )
+        .child(
+            tool(&icons::PLUS, "Zoom In", "mod+=")
+                .disabled(none)
+                .on_press(|s: &mut Viewer, tx: &mut Tx| s.zoom_by(1, tx))
+                .build(k)
+                .key("zoom-in"),
+        )
+        .child(zooms);
+
+    let right = row()
+        .gap(4.0)
+        .center_y()
+        .justify_end()
+        .child(
+            tool(&icons::OPEN, "Open", "mod+o")
+                .on_press(|s: &mut Viewer, tx: &mut Tx| s.ask_for_file(tx))
+                .build(k)
+                .key("open"),
+        )
+        .child(
+            tool(&icons::PRINT, "Print", "mod+p")
+                .disabled(none)
+                .on_press(|s: &mut Viewer| s.print())
+                .build(k)
+                .key("print"),
+        )
+        .child(
+            tool(&icons::SAVE, "Save a Copy", "mod+s")
+                .disabled(none)
+                .on_press(|s: &mut Viewer, tx: &mut Tx| s.save_copy(tx))
+                .build(k)
+                .key("save"),
+        )
+        .child(tools_menu(s, k, layer));
+
+    row()
+        .key("toolbar")
+        .w_full()
+        .h(44.0)
+        .px(8.0)
+        .gap(8.0)
+        .center_y()
+        .fill(k.c.bg_base)
+        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_base)
+        .child(left.grow(1.0))
+        .child(middle)
+        .child(right.grow(1.0))
+}
+
+pub fn toggle_sidebar(s: &mut Viewer, tx: &mut Tx) {
+    if s.doc.is_none() {
+        return;
+    }
+    let has_outline = s.doc.as_ref().is_some_and(|d| !d.outline.is_empty());
+    s.panel = match s.panel {
+        Some(_) => None,
+        None if has_outline => Some(Panel::Outline),
+        None => Some(Panel::Thumbnails),
+    };
+    tx.instant();
+}
+
+fn page_total(s: &Viewer, page: usize, count: usize) -> String {
+    // With labels such as "iv", also say which page that is.
+    if s.page_label(page) == (page + 1).to_string() {
+        format!("of {count}")
+    } else {
+        format!("({} of {count})", page + 1)
+    }
+}
+
+fn percent(scale: f32) -> String {
+    format!("{}%", (scale * 100.0).round())
+}
+
+fn tools_menu(s: &Viewer, k: &Kit, layer: &mut Vec<El>) -> El {
+    type Act = fn(&mut Viewer, &mut Tx);
+    let none = s.doc.is_none();
+    let item = |label: &str, act: Act| {
+        MenuItem::new(label)
+            .disabled(none)
+            .on_select_tx(move |s: &mut Viewer, tx| {
+                s.popup = None;
+                act(s, tx);
+            })
+    };
+    let choice = |label: &str, on: bool, act: Act| item(label, act).radio(on);
+    let one_row = matches!(s.scroll, Scroll::Horizontal);
+    Menu::new("tools")
+        .label("Tools")
+        .trigger(
+            tool(&icons::MORE, "Tools", "")
+                .expanded(s.popup == Some(Popup::Tools))
+                .on_press(|s: &mut Viewer| {
+                    s.popup = (s.popup != Some(Popup::Tools)).then_some(Popup::Tools);
+                })
+                .build(k)
+                .key("tools-button"),
+        )
+        .open(s.popup == Some(Popup::Tools))
+        .on_close(|s: &mut Viewer| {
+            if s.popup == Some(Popup::Tools) {
+                s.popup = None;
+            }
+        })
+        .min_width(220.0)
+        .item(
+            item("Presentation Mode", |s, tx| s.toggle_presentation(tx))
+                .shortcut(keys("mod+alt+p")),
+        )
+        .separator()
+        .item(item("Go to First Page", |s, tx| s.go_to_page(0, tx)).shortcut(keys("home")))
+        .item(item("Go to Last Page", |s, tx| s.go_to_page(usize::MAX, tx)).shortcut(keys("end")))
+        .item(
+            item("Back", |s, tx| s.go(-1, tx))
+                .shortcut(keys("mod+["))
+                .disabled(!s.can_go(-1)),
+        )
+        .item(
+            item("Forward", |s, tx| s.go(1, tx))
+                .shortcut(keys("mod+]"))
+                .disabled(!s.can_go(1)),
+        )
+        .separator()
+        .item(item("Rotate Clockwise", |s, tx| s.rotate(true, tx)).shortcut(keys("r")))
+        .item(
+            item("Rotate Counterclockwise", |s, tx| s.rotate(false, tx)).shortcut(keys("shift+r")),
+        )
+        .separator()
+        .item(
+            choice("Text Selection Tool", !s.hand_tool, |s, _| {
+                s.hand_tool = false
+            })
+            .shortcut(keys("s")),
+        )
+        .item(choice("Hand Tool", s.hand_tool, set_hand_tool).shortcut(keys("h")))
+        .separator()
+        .item(choice(
+            "Page Scrolling",
+            s.scroll == Scroll::Page,
+            |s, tx| {
+                s.set_scroll(Scroll::Page, tx);
+            },
+        ))
+        .item(choice(
+            "Vertical Scrolling",
+            s.scroll == Scroll::Vertical,
+            |s, tx| {
+                s.set_scroll(Scroll::Vertical, tx);
+            },
+        ))
+        .item(choice(
+            "Horizontal Scrolling",
+            s.scroll == Scroll::Horizontal,
+            |s, tx| {
+                s.set_scroll(Scroll::Horizontal, tx);
+            },
+        ))
+        .item(choice(
+            "Wrapped Scrolling",
+            s.scroll == Scroll::Wrapped,
+            |s, tx| {
+                s.set_scroll(Scroll::Wrapped, tx);
+            },
+        ))
+        .separator()
+        .item(
+            choice("No Spreads", s.spread == Spread::None, |s, tx| {
+                s.set_spread(Spread::None, tx)
+            })
+            .disabled(none || one_row),
+        )
+        .item(
+            choice("Odd Spreads", s.spread == Spread::Odd, |s, tx| {
+                s.set_spread(Spread::Odd, tx)
+            })
+            .disabled(none || one_row),
+        )
+        .item(
+            choice("Even Spreads", s.spread == Spread::Even, |s, tx| {
+                s.set_spread(Spread::Even, tx)
+            })
+            .disabled(none || one_row),
+        )
+        .separator()
+        .item(item("Document Properties…", |s, _| {
+            s.popup = Some(Popup::Properties)
+        }))
+        .build(k, layer)
+}
+
+/// A shortcut as the system's own menus write it.
+fn keys(shortcut: &str) -> String {
+    shortcut
+        .parse::<Shortcut>()
+        .map_or_else(|_| shortcut.into(), |s| s.keycaps().concat())
+}
+
+pub fn set_hand_tool(s: &mut Viewer, tx: &mut Tx) {
+    s.hand_tool = true;
+    tx.clear_text_selection();
+}
+
+fn welcome(s: &Viewer, k: &Kit) -> El {
+    let message = if s.opening {
+        "Opening…"
+    } else {
+        "Drop a PDF here, or open one."
+    };
+    let mut out = col()
+        .key("welcome")
+        .w_full()
+        .h_full()
+        .center()
+        .gap(12.0)
+        .child(text(message).font(k.ty.body).color(k.c.text_muted));
+    if !s.opening {
+        out = out.child(
+            Button::new("Open…")
+                .variant(ButtonVariant::Contrast)
+                .on_press(|s: &mut Viewer, tx: &mut Tx| s.ask_for_file(tx))
+                .build(k)
+                .key("welcome-open"),
+        );
+    }
+    out
+}
+
+fn notice_bar(notice: &str, k: &Kit) -> El {
+    row()
+        .key("notice")
+        .role("alert")
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(12.0)
+        .center_y()
+        .fill(k.c.layer_02)
+        .border_sides([1.0, 0.0, 0.0, 0.0], k.c.border_base)
+        .child(
+            text(notice)
+                .font(k.ty.ui)
+                .color(k.c.text_base)
+                .grow(1.0)
+                .wrap(),
+        )
+        .child(
+            Button::new("Dismiss")
+                .on_press(|s: &mut Viewer| s.notice = None)
+                .build(k)
+                .key("dismiss"),
+        )
+}
+
+fn pages(s: &Viewer, k: &Kit) -> El {
+    let Some(open) = &s.doc else { return el() };
+    let [w, h] = open.layout.size;
+    let mut sheet = el().key("sheet").size(w, h).selection_group(true);
+    for &page in &open.mounted {
+        if let Some(Some(rect)) = open.layout.pages.get(page) {
+            sheet = sheet.child(page_view(s, open, page, *rect, k));
+        }
+    }
+    let area = el()
+        .key(PAGES)
+        .w_full()
+        .h_full()
+        .scroll_xy()
+        .label("Document")
+        .on_scroll_offset_state(|s: &mut Viewer, at, tx| s.on_scroll(at, tx))
+        .on_magnify(|s: &mut Viewer, e, tx| {
+            if s.doc.is_none() || s.presenting.is_some() {
+                return false;
+            }
+            s.pinch(1.0 + e.delta, [e.x, e.y], tx);
+            true
+        })
+        .on_selection_change(|s: &mut Viewer, change, _| {
+            if let Some(open) = &mut s.doc {
+                open.selection = change.selection().and_then(|selection| {
+                    let mut pages = selection
+                        .texts()
+                        .iter()
+                        .filter_map(|t| t.key()?.strip_prefix("text-")?.parse().ok());
+                    let first = pages.next()?;
+                    Some((first, pages.next_back().unwrap_or(first)))
+                });
+            }
+        })
+        .on_any_press(|s: &mut Viewer, _, _, tx| match &mut s.doc {
+            Some(open) if open.all_selected => open.all_selected = false,
+            _ => tx.live_only(),
+        })
+        .child(sheet);
+    if s.presenting.is_some() {
+        area.on_press(|s: &mut Viewer, tx: &mut Tx| _ = s.turn_page(1, tx))
+    } else if s.hand_tool {
+        area.cursor(Cursor::Grab).on_drag(pan)
+    } else {
+        area
+    }
+}
+
+/// Drags the pages about with the hand tool.
+fn pan(s: &mut Viewer, drag: &mut Drag, tx: &mut Tx) {
+    if drag.phase == Phase::Down {
+        drag.data_xy = s.offset;
+        return;
+    }
+    let [x, y] = drag.data_xy;
+    let to = [x - (drag.x - drag.start_x), y - (drag.y - drag.start_y)];
+    s.scroll_to(to, tx);
+}
+
+fn page_view(s: &Viewer, open: &Open, page: usize, [x, y, w, h]: [f32; 4], k: &Kit) -> El {
+    let white = Color::srgb_u8(255, 255, 255);
+    let mut out = el()
+        .key(format!("page-{page}"))
+        .absolute(x, y)
+        .size(w, h)
+        .fill(white)
+        .shadow(1.0, 6.0, k.c.black.alpha(0.25));
+    if let Some(drawn) = open
+        .drawn
+        .get(&page)
+        .filter(|d| d.shot.rotation == s.rotation)
+    {
+        out = out.child(
+            el().key("image")
+                .absolute(0.0, 0.0)
+                .size(w, h)
+                .pixels(&drawn.pixels),
+        );
+    }
+    let px = s.scale * CSS_UNITS;
+    if let Some(detail) = open.details.get(&page)
+        && detail.shot.rotation == s.rotation
+        && let Some(r) = detail.shot.region
+    {
+        // Pixels of the tile per point on screen, which differs from the display's while zooming.
+        let d = detail.shot.scale / px;
+        out = out.child(
+            el().key("detail")
+                .absolute(r.x as f32 / d, r.y as f32 / d)
+                .size(f32::from(r.width) / d, f32::from(r.height) / d)
+                .pixels(&detail.pixels),
+        );
+    }
+    let Some(content) = open.pages.get(&page) else {
+        return out;
+    };
+
+    let mark = |[x, y, w, h]: [f32; 4], color: Color| el().absolute(x, y).size(w, h).fill(color);
+    if open.all_selected {
+        let all = 0..content.contents.text.rects().len();
+        for rect in content.contents.text.range_rects(all) {
+            out = out.child(mark(s.on_page(page, rect), selection_color()));
+        }
+    }
+    for (rect, current) in s.match_rects(page) {
+        out = out.child(mark(rect, match_color(current)));
+    }
+    if !s.hand_tool && s.presenting.is_none() && !content.contents.text.is_empty() {
+        // Turned as a whole, so that dragging still follows the direction of the text.
+        let (tw, th) = s.rotation.size((w, h));
+        out = out.child(
+            positioned_text(&content.layer)
+                .key(format!("text-{page}"))
+                .absolute((w - tw) / 2.0, (h - th) / 2.0)
+                .size(tw, th)
+                .rotate(match s.rotation {
+                    Rotation::None => 0.0,
+                    Rotation::Quarter => FRAC_PI_2,
+                    Rotation::Half => PI,
+                    Rotation::ThreeQuarter => -FRAC_PI_2,
+                })
+                .selection_color(selection_color()),
+        );
+    }
+    for (i, note) in content.contents.notes.iter().enumerate() {
+        let [x, y, w, h] = note.rect.map(|v| v as f32);
+        let [x, y, w, h] = s.on_page(page, pdf_core::Rect::new(x, y, w, h));
+        let help = if note.author.is_empty() {
+            note.text.clone()
+        } else {
+            format!("{}: {}", note.author, note.text)
+        };
+        out = out.child(
+            el().key(format!("note-{i}"))
+                .absolute(x, y)
+                .size(w, h)
+                .role("note")
+                .help(help),
+        );
+    }
+    for (i, link) in content.contents.links.iter().enumerate() {
+        for (j, rect) in link.rects.iter().enumerate() {
+            let [x, y, w, h] = s.on_page(page, *rect);
+            let action = link.action.clone();
+            let name = describe(s, &link.action);
+            out = out.child(
+                el().key(format!("link-{i}-{j}"))
+                    .absolute(x, y)
+                    .size(w, h)
+                    .role("link")
+                    .label(name.clone())
+                    .help(name)
+                    .cursor(Cursor::Pointer)
+                    .hover(Color::srgba_u8(255, 255, 0, 50))
+                    .on_press(move |s: &mut Viewer, tx: &mut Tx| s.follow(&action, tx)),
+            );
+        }
+    }
+    out
+}
+
+fn selection_color() -> Color {
+    oklcha(0.62, 0.19, 255.0, 0.3)
+}
+
+/// What a link does, to show before it's followed.
+fn describe(s: &Viewer, action: &Action) -> String {
+    match action {
+        Action::GoTo(to) => format!("Go to page {}", s.page_label(to.page)),
+        Action::Uri(url) => url.clone(),
+        Action::RemoteFile(name) => name.clone(),
+        Action::Named(name) => format!("{name:?}"),
+    }
+}
+
+fn find_bar(s: &Viewer, k: &Kit) -> El {
+    let toggle = |label: &str, help: &str, on: bool, flip: fn(&mut Viewer)| {
+        Button::new(label)
+            .variant(ButtonVariant::Ghost)
+            .pressed(on)
+            .help(help)
+            .on_press(move |s: &mut Viewer| flip(s))
+            .build(k)
+            .key(format!("find-{label}"))
+    };
+    let (at, total) = s.find.count();
+    let status = if s.find.query.text.is_empty() {
+        String::new()
+    } else if s.find.not_found {
+        "Phrase not found".into()
+    } else {
+        match s.find.wrapped {
+            Some(Wrapped::End) => format!("{at} of {total}, from top"),
+            Some(Wrapped::Start) => format!("{at} of {total}, from bottom"),
+            None if at == 0 => "Searching…".into(),
+            None if s.find.is_searching() => format!("{at} of {total}…"),
+            None => format!("{at} of {total}"),
+        }
+    };
+    let options = s.find.options;
+    let button = |icon, name: &str, shortcut: &str, act: fn(&mut Viewer, &mut Tx)| {
+        tool(icon, name, shortcut)
+            .on_press(move |s: &mut Viewer, tx: &mut Tx| act(s, tx))
+            .build(k)
+            .key(name.to_owned())
+    };
+    let bar = row()
+        .gap(2.0)
+        .center_y()
+        .child(
+            TextInput::new(&s.find.query)
+                .label("Find")
+                .placeholder("Find in document…")
+                .width(Some(240.0))
+                .on_edit(|s: &mut Viewer| &mut s.find.query)
+                .on_change(|s: &mut Viewer, _: &mut Tx| s.query_changed())
+                .on_key_preview(|s: &mut Viewer, e, tx| {
+                    match e.key {
+                        Key::Enter => s.find_next(e.mods.shift, tx),
+                        Key::Escape => s.close_find(tx),
+                        _ => return false,
+                    }
+                    true
+                })
+                .build(k)
+                .key(FIND_INPUT),
+        )
+        .child(button(
+            &icons::UP,
+            "Previous Match",
+            "shift+mod+g",
+            |s, tx| s.find_next(true, tx),
+        ))
+        .child(button(&icons::DOWN, "Next Match", "mod+g", |s, tx| {
+            s.find_next(false, tx)
+        }))
+        .child(button(k.glyph.close, "Close", "", |s, tx| s.close_find(tx)));
+    let toggles = row()
+        .gap(2.0)
+        .center_y()
+        .child(toggle(
+            "All",
+            "Highlight all matches",
+            s.find.highlight_all,
+            |s| {
+                s.find.highlight_all = !s.find.highlight_all;
+            },
+        ))
+        .child(toggle("Aa", "Match case", options.match_case, |s| {
+            s.find.options.match_case ^= true;
+            s.query_changed();
+        }))
+        .child(toggle(
+            "Áá",
+            "Match diacritics",
+            options.match_diacritics,
+            |s| {
+                s.find.options.match_diacritics ^= true;
+                s.query_changed();
+            },
+        ))
+        .child(toggle("Word", "Whole words", options.entire_word, |s| {
+            s.find.options.entire_word ^= true;
+            s.query_changed();
+        }))
+        .child(
+            text(status)
+                .key("find-status")
+                .role("status")
+                .live_region(LiveRegion::Polite)
+                .px(6.0)
+                .font(k.ty.small)
+                .color(if s.find.not_found {
+                    k.c.danger.fg
+                } else {
+                    k.c.text_muted
+                }),
+        );
+    col()
+        .key("find-bar")
+        .gap(4.0)
+        .padding(4.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_01)
+        .border(1.0, k.c.border_base)
+        .shadow(4.0, 16.0, k.c.black.alpha(0.2))
+        .child(bar)
+        .child(toggles)
+}
+
+/// Keys nothing else took, as in `onKeyDown` of pdf.js's `web/app.js`.
+pub fn on_key(s: &mut Viewer, e: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    let (cmd, shift, alt) = (e.mods.cmd, e.mods.shift, e.mods.alt);
+    if cmd {
+        match &e.key {
+            Key::Command('f') => s.open_find(tx),
+            Key::Command('g') if alt => tx.focus(PAGE_INPUT, true),
+            Key::Command('g') => s.find_next(shift, tx),
+            Key::Command('=' | '+') => s.zoom_by(1, tx),
+            Key::Command('-') => s.zoom_by(-1, tx),
+            Key::Command('0') => s.set_zoom(Zoom::Auto, None, tx),
+            Key::Command('o') => s.ask_for_file(tx),
+            Key::Command('s') => s.save_copy(tx),
+            Key::Command('p') if alt => s.toggle_presentation(tx),
+            Key::Command('p') => s.print(),
+            Key::Command('[') => s.go(-1, tx),
+            Key::Command(']') => s.go(1, tx),
+            _ => return false,
+        }
+        return true;
+    }
+    if s.doc.is_none() {
+        return false;
+    }
+    let presenting = s.presenting.is_some();
+    // Arrow keys turn the page when there is nothing to scroll that way.
+    let fits_across = s
+        .doc
+        .as_ref()
+        .is_some_and(|d| d.layout.size[0] <= s.viewport[0] + 1.0);
+    let fits_down = s
+        .doc
+        .as_ref()
+        .is_some_and(|d| d.layout.size[1] <= s.viewport[1] + 1.0);
+    let by_page = s.scroll == Scroll::Page && fits_down;
+    match &e.key {
+        Key::Escape if presenting => s.toggle_presentation(tx),
+        Key::Escape if s.find.open => s.close_find(tx),
+        Key::BrowserBack => s.go(-1, tx),
+        Key::BrowserForward => s.go(1, tx),
+        Key::Left if alt => s.go(-1, tx),
+        Key::Right if alt => s.go(1, tx),
+        Key::Left if fits_across => _ = s.turn_page(-1, tx),
+        Key::Right if fits_across => _ = s.turn_page(1, tx),
+        Key::Up | Key::PageUp | Key::Backspace if by_page => _ = s.turn_page(-1, tx),
+        Key::Down | Key::PageDown | Key::Enter if by_page => _ = s.turn_page(1, tx),
+        Key::Left => s.scroll_to([s.offset[0] - 40.0, s.offset[1]], tx),
+        Key::Right => s.scroll_to([s.offset[0] + 40.0, s.offset[1]], tx),
+        Key::Up => s.scroll_to([s.offset[0], s.offset[1] - 40.0], tx),
+        Key::Down => s.scroll_to([s.offset[0], s.offset[1] + 40.0], tx),
+        Key::PageUp => tx.scroll_page(PAGES, -1),
+        Key::PageDown => tx.scroll_page(PAGES, 1),
+        Key::Home => s.go_to_page(0, tx),
+        Key::End => s.go_to_page(usize::MAX, tx),
+        Key::Function(4) => toggle_sidebar(s, tx),
+        Key::Text(c) => match c.as_str() {
+            " " if by_page => _ = s.turn_page(if shift { -1 } else { 1 }, tx),
+            " " => tx.scroll_page(PAGES, if shift { -1 } else { 1 }),
+            "n" | "j" => _ = s.turn_page(1, tx),
+            "p" | "k" => _ = s.turn_page(-1, tx),
+            "r" => s.rotate(true, tx),
+            "R" => s.rotate(false, tx),
+            "s" => s.hand_tool = false,
+            "h" => set_hand_tool(s, tx),
+            _ => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+
+/// Select All and Copy cover the whole document, including pages that aren't drawn.
+pub fn on_key_capture(s: &mut Viewer, e: &rune::KeyEvent, tx: &mut Tx) -> bool {
+    if tx.text_focused() || s.doc.is_none() || s.popup.is_some() || s.password.is_some() {
+        return false;
+    }
+    let all_selected = s.doc.as_ref().is_some_and(|d| d.all_selected);
+    if e.is_command('a') {
+        s.select_all(tx);
+        true
+    } else if e.is_command('c') && all_selected {
+        s.copy_all();
+        true
+    } else {
+        false
+    }
+}
+
+/// The width a thumbnail takes in the sidebar.
+pub const THUMB_CELL: f32 = THUMB_WIDTH + 24.0;

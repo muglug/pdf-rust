@@ -1,0 +1,15 @@
+[package]
+name = "pdf-core"
+description = "Read-only PDF document model: rendering, text geometry, search, outline, links and attachments."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+hayro.workspace = true
+unicode-bidi = "0.3"
+unicode-normalization = "0.1"
+unicode-segmentation = "1"
+# Not used directly. hayro asks for ^0.5.17, but 0.5.19 removed `scaled_dimensions`, which it calls.
+zune-jpeg = { version = "=0.5.17", default-features = false }

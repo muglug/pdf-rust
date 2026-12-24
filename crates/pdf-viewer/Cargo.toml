@@ -1,0 +1,12 @@
+[package]
+name = "pdf-viewer"
+description = "PDF viewer built on the Rune UI framework."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+pdf-core.workspace = true
+rune.workspace = true
+rune-kit.workspace = true
