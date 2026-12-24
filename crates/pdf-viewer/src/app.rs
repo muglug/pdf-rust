@@ -6,12 +6,13 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use pdf_core::{
     Action, Attachment, DestKind, Destination, Document, Info, InitialView, LayerChange,
     NamedAction, OpenError, PageLayout, Rect, Region, Rotation, SearchText, SetLayers, SidebarMode,
 };
+use rune::time::Instant;
 use rune::{
     FileDialogOptions, GesturePhase, LiveRegion, Pixels, PointerMode, PositionedText, ScrollPos,
     ScrollSource, TextEdit, Tx, WakeKey, Waker, WheelEvent,
@@ -152,6 +153,8 @@ pub struct Viewer {
     pub thumbs_scroll: [f32; 2],
     /// Whether to scroll by trackpad ourselves, as Preview does.
     pub glides: bool,
+    /// Whether nothing tells when fingers land on it or leave, as in browsers.
+    pub unheard: bool,
     pub glide: Glide,
     /// That of the thumbnails, and where they are.
     pub side_glide: Glide,
@@ -292,6 +295,7 @@ pub struct Place {
 fn follow(
     glide: &mut Glide,
     e: &WheelEvent,
+    unheard: bool,
     (offset, max, view): ([f32; 2], [f32; 2], [f32; 2]),
     tx: &mut Tx,
 ) -> Option<bool> {
@@ -306,6 +310,15 @@ fn follow(
         return turned.then_some(true);
     }
     let time = e.time.unwrap_or_else(|| tx.clock());
+    if unheard && !is_wheel {
+        // What can't scroll across is left to the browser, for which that means to go back.
+        if e.dx.abs() > e.dy.abs() && max[0] < 0.5 && !glide.is_active() {
+            return None;
+        }
+        glide.feel([e.dx, e.dy], (offset, max, view), time, tx.clock());
+        tx.wake_after(Duration::ZERO);
+        return Some(true);
+    }
     if !is_wheel {
         if e.phase == GesturePhase::Began && e.momentum && glide.is_prompt(time) {
             glide.coast();
@@ -396,6 +409,7 @@ impl Viewer {
             thumbs_in_view: 0..0,
             thumbs_scroll: [0.0; 2],
             glides: glide::is_needed(),
+            unheard: cfg!(target_arch = "wasm32"),
             glide: Glide::new(),
             side_glide: Glide::new(),
             side_at: ScrollPos::default(),
@@ -428,6 +442,27 @@ impl Viewer {
         });
     }
 
+    /// Opens a file that the user has given the browser.
+    #[cfg(target_arch = "wasm32")]
+    pub fn open_handle(&mut self, file: rune::FileHandle) {
+        let name = file.name().to_owned();
+        self.open_later(
+            name,
+            async move { file.read().await.map_err(|e| e.to_string()) },
+        );
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn open_later(
+        &mut self,
+        name: String,
+        file: impl Future<Output = Result<Vec<u8>, String>> + 'static,
+    ) {
+        self.password = None;
+        let ticket = self.begin_opening(name.clone(), None);
+        self.pool.open_later(ticket, name, file);
+    }
+
     fn next_ticket(&mut self) -> u64 {
         self.last_ticket += 1;
         self.last_ticket
@@ -435,6 +470,13 @@ impl Viewer {
 
     pub fn ask_for_file(&mut self, tx: &mut Tx) {
         let options = FileDialogOptions::new().filter("PDF", &["pdf"]);
+        #[cfg(target_arch = "wasm32")]
+        tx.pick_file(options, |s: &mut Self, chosen, _| match chosen {
+            Ok(Some(file)) => s.open_handle(file),
+            Ok(None) => {}
+            Err(e) => s.notice = Some(format!("Can’t ask for a file: {e}")),
+        });
+        #[cfg(not(target_arch = "wasm32"))]
         tx.open_file(options, |s: &mut Self, chosen, _| match chosen {
             Ok(Some(path)) => s.open_path(&path),
             Ok(None) => {}
@@ -862,7 +904,13 @@ impl Viewer {
         let [w, h] = open.layout.size;
         let max = [w - self.viewport[0], h - self.viewport[1]];
         self.glide.bounces = !self.reduced_motion.get();
-        let taken = follow(&mut self.glide, e, (self.offset, max, self.viewport), tx);
+        let taken = follow(
+            &mut self.glide,
+            e,
+            self.unheard,
+            (self.offset, max, self.viewport),
+            tx,
+        );
         self.follow_bars(Some(tx.clock()));
         if taken != Some(true) || !self.move_to(self.glide.offset(), tx) {
             tx.live_only();
@@ -879,7 +927,7 @@ impl Viewer {
         let at = &self.side_at;
         self.side_glide.bounces = !self.reduced_motion.get();
         let place = (at.offset, at.max, at.viewport);
-        let taken = follow(&mut self.side_glide, e, place, tx);
+        let taken = follow(&mut self.side_glide, e, self.unheard, place, tx);
         if taken == Some(true) {
             tx.scroll_to_instant(THUMBS, 0.0, self.side_glide.offset()[1]);
         }
@@ -1401,6 +1449,9 @@ impl Viewer {
     /// Takes in finished background work. Returns whether anything changed.
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let mut changed = false;
+        if self.pool.work() {
+            tx.wake_after(Duration::ZERO);
+        }
         while let Ok(message) = self.inbox.try_recv() {
             changed |= self.receive(message, tx);
         }
@@ -1470,6 +1521,10 @@ impl Viewer {
                     return false;
                 };
                 self.fail(&opening.name, &error);
+            }
+            #[cfg(target_arch = "wasm32")]
+            Message::NotSaved { name, error } => {
+                self.notice = Some(format!("Can’t save {name}: {error}"));
             }
             Message::Drawn {
                 ticket,
@@ -2247,6 +2302,13 @@ fn save(tx: &mut Tx, name: String, bytes: Arc<Vec<u8>>) {
         file_name: Some(name),
         ..FileDialogOptions::new()
     };
+    #[cfg(target_arch = "wasm32")]
+    tx.pick_save_file(options, move |s: &mut Viewer, chosen, _| match chosen {
+        Ok(Some(file)) => s.pool.save(file, bytes),
+        Ok(None) => {}
+        Err(e) => s.notice = Some(format!("Can’t save: {e}")),
+    });
+    #[cfg(not(target_arch = "wasm32"))]
     tx.save_file(options, move |s: &mut Viewer, chosen, _| match chosen {
         Ok(Some(path)) => {
             if let Err(e) = std::fs::write(&path, bytes.as_slice()) {

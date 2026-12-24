@@ -9,8 +9,41 @@ repository.workspace = true
 [dependencies]
 chrono.workspace = true
 pdf-core.workspace = true
-rune.workspace = true
 rune-kit.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Without the feature for them Rune shows no file dialogs, and says nothing of it.
+rune = { workspace = true, features = ["default", "native-file-dialog"] }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# All that Rune does by default but `jspi`, which not every browser has, and what only desktop
+# systems need.
+rune = { workspace = true, features = [
+    "a11y-tree",
+    "cpu-boot",
+    "desktop-shell",
+    "embedded-fonts",
+    "partial-damage",
+    "retained-paint",
+    "text-edit",
+    "web-browser",
+] }
+js-sys = "0.3"
+pdf-draw.workspace = true
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = [
+    "Event",
+    "EventTarget",
+    "Location",
+    "Navigator",
+    "PointerEvent",
+    "PointerEventInit",
+    "Response",
+    "Url",
+    "UrlSearchParams",
+    "WheelEvent",
+    "Window",
+] }
 
 # For `rune bundle`, which makes an app that the system can open PDFs with.
 [package.metadata.rune.bundle]

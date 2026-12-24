@@ -1,6 +1,6 @@
 # PDF viewer in Rust
 
-A read-only port of the PDF.js viewer to Rust, as a native app on the
+A read-only port of the PDF.js viewer to Rust, as a native app and for browsers, on the
 [Rune](https://github.com/anomalyco/rune) UI framework. PDFs are parsed and drawn by
 [hayro](https://github.com/LaurenzV/hayro).
 
@@ -20,7 +20,33 @@ rune bundle -p pdf-viewer --format app
 
 - `pdf-core`: everything about documents, without a UI. Drawing, text with the place of each
   character, search, outline, links, attachments, layers, page labels.
+- `pdf-draw`: `pdf-core` for the Web Workers of the web version, where it draws and reads pages.
 - `pdf-viewer`: the app, which replaces `web/`.
+
+## In a browser
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130
+crates/web-build.sh
+```
+
+This also needs Python 3.11 or later. It makes a folder of static files, `target/web`, for any web
+server. Browsers want it over HTTPS or from `localhost`. To try it, run
+`python3 -m http.server -d target/web` and open http://localhost:8000.
+
+It opens files from the Open button or by dropping them on the page, and those on its own site by
+address, as PDF.js does: `/?file=/some/document.pdf`. Nothing is sent anywhere. It does all that the
+app does, except that:
+
+- A page that takes more than 4 GB of memory to draw, or two minutes, shows an error instead.
+- Chinese, Japanese and Korean text in fonts that aren't embedded doesn't show, as browsers don't
+  hand out the system's fonts.
+- It bounces at the ends of a document on Macs only, and content coasts as on any other page there.
+  Browsers don't say when fingers leave the trackpad, so this is told from how scrolling slows down.
+- It is about 24 MB, or 10 MB compressed, so serve it compressed.
+
+## The viewer
 
 The sidebar is a single rail of page thumbnails, which scrolls as the pages do. F4 hides it. The
 outline and the lists of attachments and layers that PDF.js has there aren't shown. Files attached
@@ -33,7 +59,7 @@ Password-protected documents open with any password that PDF.js accepts, includi
 only the attachments are protected.
 
 Opening a document again returns to where you were, with the same zoom, rotation and layout. This is
-kept for the last 20 documents, in `places.txt`:
+kept for the last 20 documents, in `places.txt`, or the browser's storage for the site:
 
 - macOS: `~/Library/Application Support/PDF Viewer/`
 - Linux: `$XDG_STATE_HOME/PDF Viewer/` or `~/.local/state/PDF Viewer/`
@@ -62,7 +88,7 @@ Text is selected in the order the document draws it, as in PDF.js, even if its t
 ## Not ported
 
 Everything that changes a document (annotation editor, signatures, filling in forms), scripting,
-XFA forms, and the web build. Form fields and annotations can be seen and read, but only links and
+and XFA forms. Form fields and annotations can be seen and read, but only links and
 attached files can be used.
 
 Some fonts that aren't embedded, some shadings and a few damaged files that PDF.js can recover don't
@@ -76,6 +102,7 @@ Printing is done by the system. On macOS, a layer that is a whole embedded drawi
 ```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets
+cargo clippy -p pdf-viewer -p pdf-draw --target wasm32-unknown-unknown
 ```
 
 `pdf-viewer`'s tests drive the whole interface without a window, on documents from `test/pdfs`.

@@ -281,6 +281,20 @@ impl Document {
         (changed.page_count() == self.page_count()).then_some(changed)
     }
 
+    /// The document to draw with these layers visible: this one, or a copy if need be.
+    pub fn showing(&self, visible: &HashSet<Id>) -> Option<Self> {
+        if self.draws_layers(visible) {
+            Some(self.clone())
+        } else {
+            self.with_layers(visible)
+        }
+    }
+
+    /// The password it was opened with, or an empty one.
+    pub fn password(&self) -> &str {
+        &self.password
+    }
+
     /// The links the document defines on a page.
     pub fn links(&self, page: usize) -> Vec<Link> {
         links::read_links(self, page)

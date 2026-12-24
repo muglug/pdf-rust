@@ -1,0 +1,17 @@
+[package]
+name = "pdf-draw"
+description = "Draws PDF pages in a Web Worker, for the viewer in a browser."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# The functions a Web Worker calls. Only the module for the worker should have them.
+guest = []
+
+[dependencies]
+pdf-core.workspace = true

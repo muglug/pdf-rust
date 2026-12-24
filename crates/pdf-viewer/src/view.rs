@@ -91,13 +91,19 @@ pub fn view(s: &Viewer, cx: &mut Cx<Viewer>) -> El {
         hours_24: cx.uses_24_hour_time(),
     };
     dialogs::view(s, &region, &k, &mut layer);
-    root.on_drop_files(|s: &mut Viewer, files, _| {
+    #[cfg(target_arch = "wasm32")]
+    let root = root.on_drop_file_handles(|s: &mut Viewer, files, _| {
+        if let Some(file) = files.first() {
+            s.open_handle(file.clone());
+        }
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let root = root.on_drop_files(|s: &mut Viewer, files, _| {
         if let Some(file) = files.first() {
             s.open_path(file);
         }
-    })
-    .accepts_extensions(&["pdf"])
-    .children(layer)
+    });
+    root.accepts_extensions(&["pdf"]).children(layer)
 }
 
 /// Paints the controls in the few colours of the system's contrast theme.

@@ -4,8 +4,12 @@
 //! view coasts by a law of its own, a good deal less far than the events that the system sends to
 //! other apps after the fingers left. Of those events only the first counts here: it doesn't come
 //! if the user has turned inertia off, and then nothing coasts.
+//!
+//! Browsers don't tell of fingers that land or leave, only how far to scroll. There the content
+//! coasts by the system's events, as on any other page, and [`Hearing`] tells from their sizes when
+//! what is past an end has to spring back.
 
-use std::sync::OnceLock;
+use std::collections::VecDeque;
 
 use rune::Live;
 
@@ -33,9 +37,98 @@ const PATIENCE: f64 = 0.06;
 /// The system's coasting fades to moves this small, unless a finger stops it.
 const FADED: f32 = 2.0;
 
-/// Whether this system's own scroll views follow these laws. Rune has those of older ones.
+// What follows was tried on recordings of swipes, with and without inertia. The start of every
+// coasting was noticed, some 80 ms late, and next to no fingers were taken for one.
+
+/// Events further apart than this, in seconds, aren't of one swipe.
+const QUIET: f64 = 0.1;
+/// Coasting is this many events in a row that didn't grow,
+const STEADY: u32 = 4;
+/// of which this many shrank,
+const SHRUNK: u32 = 2;
+/// but none by more than to this part and some. Fingers aren't as smooth.
+const SMOOTH: f32 = 0.7;
+const SOME: f32 = 2.0;
+/// It never grows again, so this many events that have grown to this and some are new fingers.
+const REGROWN: u32 = 2;
+const GROWTH: (f32, f32) = (2.0, 3.0);
+
+/// What the sizes of a trackpad's events tell of the fingers.
+#[derive(Default)]
+struct Hearing {
+    recent: VecDeque<([f32; 2], f64)>,
+    steady: u32,
+    shrunk: u32,
+    /// The least size since the content coasts, if it does.
+    least: Option<f32>,
+    grown: u32,
+}
+
+impl Hearing {
+    /// Takes an event. Returns whether another swipe begins with it.
+    fn hear(&mut self, by: [f32; 2], time: f64) -> bool {
+        let size = |by: [f32; 2]| by[0].abs().max(by[1].abs());
+        let now = size(by);
+        let last = self.recent.back().copied();
+        let turned = |last: [f32; 2]| last[0] * by[0] + last[1] * by[1] < 0.0;
+        self.grown = match self.least {
+            Some(least) if now > GROWTH.0 * least + GROWTH.1 => self.grown + 1,
+            _ => 0,
+        };
+        let is_new = last.is_none_or(|(_, at)| time - at > QUIET)
+            || self.least.is_some() && last.is_some_and(|(by, _)| turned(by))
+            || self.grown >= REGROWN;
+        if is_new {
+            *self = Self::default();
+        } else if let Some((last, _)) = last {
+            let last = size(last);
+            if now <= last && now >= SMOOTH * last - SOME && !turned(self.recent[0].0) {
+                self.steady += 1;
+                self.shrunk += u32::from(now < last);
+            } else {
+                (self.steady, self.shrunk) = (0, 0);
+            }
+            if self.least.is_some() || self.steady >= STEADY && self.shrunk >= SHRUNK {
+                self.least = Some(self.least.unwrap_or(now).min(now));
+            }
+        }
+        self.recent.push_back((by, time));
+        while self.recent.len() > 6 {
+            self.recent.pop_front();
+        }
+        is_new
+    }
+
+    fn coasts(&self) -> bool {
+        self.least.is_some()
+    }
+
+    /// How fast the content has been moving, over more than one event as these may come in pairs.
+    fn speed(&self, axis: usize) -> f64 {
+        let (Some(first), Some(last)) = (self.recent.front(), self.recent.back()) else {
+            return 0.0;
+        };
+        let far: f64 = (self.recent.iter().skip(1))
+            .map(|(by, _)| -f64::from(by[axis]))
+            .sum();
+        if last.1 > first.1 {
+            far / (last.1 - first.1)
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Whether this system's own scroll views follow these laws. Rune has those of older ones, but not
+/// in browsers, which don't say what version it is.
+#[cfg(target_arch = "wasm32")]
 pub fn is_needed() -> bool {
-    static NEEDED: OnceLock<bool> = OnceLock::new();
+    crate::web::is_mac()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn is_needed() -> bool {
+    static NEEDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *NEEDED.get_or_init(|| {
         if !cfg!(target_os = "macos") {
             return false;
@@ -45,6 +138,7 @@ pub fn is_needed() -> bool {
     })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn major_version(plist: &str) -> Option<u32> {
     let (_, rest) = plist.split_once("<key>ProductVersion</key>")?;
     let (_, rest) = rest.split_once("<string>")?;
@@ -118,6 +212,11 @@ pub struct Glide {
     system: Option<f32>,
     /// Whether there are fingers on the trackpad.
     pub fingers: bool,
+    /// What tells of them in a browser.
+    hearing: Hearing,
+    unheard: bool,
+    /// Whether this swipe has done what it can, and the rest is the system's coasting.
+    spent: bool,
     /// Whether content may go past its ends.
     pub bounces: bool,
     /// What to move the content by for the part that scrolling can't show.
@@ -139,6 +238,9 @@ impl Glide {
             lifted: f64::NEG_INFINITY,
             system: None,
             fingers: false,
+            hearing: Hearing::default(),
+            unheard: false,
+            spent: false,
             bounces: true,
             shift: Live::new([0.0; 2]),
         }
@@ -154,7 +256,7 @@ impl Glide {
         matches!(
             self.motion,
             Motion::Waiting { .. } | Motion::Coasting { .. } | Motion::Springing { .. }
-        )
+        ) || self.unheard && self.motion == Motion::Held
     }
 
     pub fn is_active(&self) -> bool {
@@ -311,6 +413,52 @@ impl Glide {
         !self.fingers && time - self.lifted <= PROMPT
     }
 
+    /// Moves by an event that doesn't tell of the fingers, in an area as in [`Self::begin`]. `now`
+    /// is the time of the frame.
+    pub fn feel(
+        &mut self,
+        by: [f32; 2],
+        (offset, max, view): ([f32; 2], [f32; 2], [f32; 2]),
+        time: f64,
+        now: f64,
+    ) {
+        let is_new = self.hearing.hear(by, time);
+        if !is_new && self.spent {
+            return;
+        }
+        // Something else may have scrolled during the swipe, as a key.
+        if is_new || !self.is_active() {
+            if self.motion == Motion::Held && self.past(0) == 0.0 && self.past(1) == 0.0 {
+                self.motion = Motion::Still;
+            }
+            self.begin(offset, max, view, time);
+            self.unheard = true;
+            self.spent = false;
+        }
+        let before = [self.past(0), self.past(1)];
+        self.drag(by, time);
+        let Some(axis) = self.axis else { return };
+        let (past, speed) = (self.past(axis), self.hearing.speed(axis));
+        if !self.hearing.coasts() || past * speed <= 0.0 {
+            return;
+        }
+        let speed = if before[axis] == 0.0 {
+            speed
+        } else {
+            // The fingers left a little ago, so go on as fast as it was seen to move.
+            let view = self.view[axis];
+            let give = GIVE / (1.0 + pull(past, view).abs() * GIVE / view).powi(2);
+            (speed * give + SPRING * past) / IMPACT
+        };
+        self.fingers = false;
+        self.spent = true;
+        self.motion = Motion::Springing {
+            from: past,
+            speed,
+            since: now,
+        };
+    }
+
     /// The system begins to coast.
     pub fn coast(&mut self) {
         self.system = Some(0.0);
@@ -340,6 +488,10 @@ impl Glide {
 
     /// Moves on to the time of a frame.
     pub fn step(&mut self, now: f64) {
+        if self.unheard && self.motion == Motion::Held && now - self.heard > QUIET {
+            self.rest();
+            self.lift(self.heard, now);
+        }
         let axis = self.axis.unwrap_or(1);
         let max = self.max[axis];
         if let Motion::Waiting { since, .. } = self.motion
@@ -406,10 +558,22 @@ impl Glide {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     const FRAME: f64 = 1.0 / 120.0;
+
+    /// A swipe as it was recorded: moves of the fingers, and then of the system's coasting.
+    pub const FINGERS: &[f32] = &[
+        1.0, 5.0, 9.0, 26.0, 32.0, 35.0, 39.0, 41.0, 32.0, 28.0, 25.0, 28.0, 25.0,
+    ];
+    pub const COASTING: &[f32] = &[
+        52.0, 57.0, 60.0, 58.0, 58.0, 56.0, 56.0, 53.0, 53.0, 50.0, 50.0, 49.0, 47.0, 46.0, 46.0,
+        45.0, 43.0, 41.0, 40.0, 40.0, 38.0, 38.0, 36.0, 34.0, 34.0, 32.0, 32.0, 30.0, 30.0, 28.0,
+        27.0, 27.0, 26.0, 25.0, 24.0, 23.0, 21.0, 21.0, 21.0, 20.0, 19.0, 17.0, 17.0, 17.0, 17.0,
+        15.0, 15.0, 13.0, 13.0, 13.0, 13.0, 11.0, 11.0, 11.0, 10.0, 10.0, 10.0, 8.0, 8.0, 8.0, 8.0,
+        7.0, 7.0, 7.0, 7.0, 6.0, 6.0, 6.0, 5.0, 5.0, 5.0, 5.0, 5.0, 4.0, 4.0, 4.0, 4.0, 4.0,
+    ];
 
     fn glide(at: f32) -> Glide {
         let mut g = Glide::new();
@@ -601,5 +765,86 @@ mod tests {
         let plist = "<key>ProductVersion</key>\n\t<string>27.2.1</string>";
         assert_eq!(major_version(plist), Some(27));
         assert_eq!(major_version("<dict/>"), None);
+    }
+
+    const AREA: ([f32; 2], [f32; 2], [f32; 2]) = ([0.0, 300.0], [0.0, 10_000.0], [800.0, 600.0]);
+
+    /// Feels moves, one a frame, and returns where they took the content.
+    fn feel(g: &mut Glide, moves: &[f32], from: f32, time: &mut f64) -> Vec<f64> {
+        let at = |&by: &f32| {
+            *time += FRAME;
+            g.step(*time);
+            let (_, max, view) = AREA;
+            g.feel([0.0, by], ([0.0, from], max, view), *time, *time);
+            g.at[1]
+        };
+        moves.iter().map(at).collect()
+    }
+
+    fn rest(g: &mut Glide, time: &mut f64, seconds: f64) -> Vec<f64> {
+        let end = *time + seconds;
+        let mut places = vec![];
+        while *time < end {
+            *time += FRAME;
+            g.step(*time);
+            places.push(g.at[1]);
+        }
+        places
+    }
+
+    #[test]
+    fn bounces_once_where_nothing_tells_of_the_fingers() {
+        let (mut g, mut time) = (Glide::new(), 0.0);
+        let mut places = feel(&mut g, FINGERS, 700.0, &mut time);
+        let moved: f32 = FINGERS.iter().sum();
+        assert!((places.last().unwrap() - f64::from(700.0 - moved)).abs() < 0.01);
+        places.extend(feel(&mut g, COASTING, 700.0, &mut time));
+        places.extend(rest(&mut g, &mut time, 0.5));
+        let top = places.iter().copied().fold(0.0, f64::min);
+        assert!((-80.0..-20.0).contains(&top), "{top}");
+        // It goes there and back without a turn on the way.
+        let out = places.iter().position(|&p| p == top).unwrap();
+        assert!(places[..out].is_sorted_by(|a, b| a >= b));
+        assert!(places[out..].is_sorted());
+        assert_eq!((g.at[1], g.motion), (0.0, Motion::Still));
+    }
+
+    #[test]
+    fn springs_back_soon_after_an_unheard_pull() {
+        let (mut g, mut time) = (Glide::new(), 0.0);
+        feel(&mut g, FINGERS, 0.0, &mut time);
+        let pulled = g.at[1];
+        assert!(pulled < -10.0, "{pulled}");
+        // The fingers may have stopped only.
+        rest(&mut g, &mut time, 0.09);
+        assert_eq!(g.at[1], pulled);
+        rest(&mut g, &mut time, 1.0);
+        assert_eq!((g.at[1], g.is_active(), g.fingers), (0.0, false, false));
+        // Let go of in full swing, it goes on smoothly before it does.
+        time += 1.0;
+        let mut places = feel(&mut g, FINGERS, 0.0, &mut time);
+        places.extend(feel(&mut g, COASTING, 0.0, &mut time));
+        places.extend(rest(&mut g, &mut time, 1.0));
+        let steps: Vec<f64> = places.windows(2).map(|p| p[1] - p[0]).collect();
+        let jolt = steps.windows(2).map(|s| (s[1] - s[0]).abs());
+        assert!(jolt.fold(0.0, f64::max) < 3.0, "{places:.1?}");
+        assert_eq!(g.at[1], 0.0);
+    }
+
+    #[test]
+    fn answers_new_fingers_while_the_system_coasts() {
+        for turn in [-1.0, 1.0] {
+            let (mut g, mut time) = (Glide::new(), 0.0);
+            feel(&mut g, FINGERS, 0.0, &mut time);
+            feel(&mut g, &COASTING[..60], 0.0, &mut time);
+            assert!(g.spent);
+            let again: Vec<f32> = FINGERS.iter().map(|by| by * turn).collect();
+            let places = feel(&mut g, &again, 0.0, &mut time);
+            assert!(!g.spent, "{turn}");
+            assert!(
+                places.last().unwrap() * f64::from(turn) < -10.0,
+                "{places:?}"
+            );
+        }
     }
 }

@@ -14,8 +14,11 @@ mod sidebar;
 #[cfg(test)]
 mod tests;
 mod view;
+#[cfg(target_arch = "wasm32")]
+mod web;
 mod worker;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::Path;
 
 use rune::{App, AppSpec, Titlebar, Tx};
@@ -31,6 +34,12 @@ fn viewer() -> App<Viewer> {
         min_size: Some((650.0, 360.0)),
         setup: Some(|s: &mut Viewer, waker| {
             s.set_waker(waker);
+            #[cfg(target_arch = "wasm32")]
+            {
+                web::find_pointer();
+                web::open_from_address(s);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(path) = rune::extra_args().first() {
                 s.open_path(Path::new(path));
             }

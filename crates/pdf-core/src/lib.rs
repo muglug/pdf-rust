@@ -26,6 +26,7 @@ mod structure;
 mod text;
 mod tree;
 mod update;
+mod work;
 
 pub use attachments::{Attachment, PageAttachment};
 pub use dest::{Action, DestKind, Destination, LayerChange, NamedAction, SetLayers};
@@ -39,3 +40,4 @@ pub use render::{Bitmap, Region, Session};
 pub use search::{Match, SearchOptions, SearchText};
 pub use structure::{Child, Element, Id, Scope, Structure, TableInfo};
 pub use text::PageText;
+pub use work::{Contents, LayerId, Loaded, PageColors, Shot};

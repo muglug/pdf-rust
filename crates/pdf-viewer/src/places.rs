@@ -28,8 +28,12 @@ pub struct View {
     pub spread: Spread,
 }
 
-/// The file they are kept in, or `None` if the system has no place for it.
+/// The file they are kept in, or `None` if the system has no place for it. In a browser it's what
+/// they are called in the page's storage.
 pub fn file() -> Option<PathBuf> {
+    if cfg!(target_arch = "wasm32") {
+        return Some("pdf-viewer/places".into());
+    }
     let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
     let home = || var("HOME").map(PathBuf::from);
     let folder = if cfg!(target_os = "macos") {
@@ -46,7 +50,7 @@ pub fn file() -> Option<PathBuf> {
 }
 
 pub fn load(file: &Path, fingerprint: &str) -> Option<View> {
-    let text = std::fs::read_to_string(file).ok()?;
+    let text = read(file)?;
     let line = text.lines().find(|l| is_of(l, fingerprint))?;
     parse(line)
 }
@@ -54,20 +58,41 @@ pub fn load(file: &Path, fingerprint: &str) -> Option<View> {
 /// Adds a document to the file, or updates it there.
 pub fn save(file: &Path, fingerprint: &str, view: &View) -> io::Result<()> {
     // Read again each time, as other windows write to it too.
-    let text = std::fs::read_to_string(file).unwrap_or_default();
+    let text = read(file).unwrap_or_default();
     let others: Vec<&str> = text.lines().filter(|l| !is_of(l, fingerprint)).collect();
     let mut out = String::new();
     for line in &others[others.len().saturating_sub(KEPT - 1)..] {
         out += line;
         out.push('\n');
     }
-    out += &write(fingerprint, view);
+    out += &line(fingerprint, view);
+    keep(file, &out)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn read(file: &Path) -> Option<String> {
+    rune::web::storage::get(file.to_str()?).ok()?
+}
+
+#[cfg(target_arch = "wasm32")]
+fn keep(file: &Path, text: &str) -> io::Result<()> {
+    let kept = rune::web::storage::set(&file.to_string_lossy(), text);
+    kept.map_err(|e| io::Error::other(e.to_string()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read(file: &Path) -> Option<String> {
+    std::fs::read_to_string(file).ok()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn keep(file: &Path, text: &str) -> io::Result<()> {
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder)?;
     }
     // Not in place, so that a crash can't leave half a file.
     let draft = file.with_extension(format!("{}.tmp", std::process::id()));
-    std::fs::write(&draft, out)?;
+    std::fs::write(&draft, text)?;
     std::fs::rename(&draft, file)
 }
 
@@ -111,7 +136,7 @@ fn named<T: Copy>(names: &[(&str, T)], name: &str) -> Option<T> {
     names.iter().find(|(n, _)| *n == name).map(|(_, v)| *v)
 }
 
-fn write(fingerprint: &str, view: &View) -> String {
+fn line(fingerprint: &str, view: &View) -> String {
     let zoom = match view.zoom {
         Zoom::Scale(scale) => scale.to_string(),
         zoom => name(&ZOOMS, &zoom).to_owned(),

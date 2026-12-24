@@ -1681,3 +1681,63 @@ fn the_toolbar_keeps_clear_of_the_windows_own_buttons() {
         assert!(first[0] > 80.0 && first[0] < 100.0, "{first:?}");
     }
 }
+
+#[test]
+fn the_wheel_scrolls_the_rail_alone() {
+    let mut w = Window::empty();
+    w.rt.state.rail = true;
+    w.rt.state.open_path(&pdf("freeculture.pdf"));
+    w.until("the thumbnails", |s| {
+        s.doc.as_ref().is_some_and(|d| d.thumbs.len() >= 3)
+    });
+    let pages = w.rt.state.offset;
+    w.rt.pointer_move(80.0, 400.0);
+    for _ in 0..3 {
+        w.rt.wheel_event(WheelEvent::new(0.0, -100.0).at(80.0, 400.0));
+        w.frames(60);
+    }
+    assert_eq!(w.rt.state.thumbs_scroll[0], 300.0);
+    assert_eq!(w.rt.state.offset, pages);
+}
+
+/// Swipes as in a browser, which doesn't tell of fingers, until the content is past its end.
+#[test]
+fn both_areas_bounce_in_a_browser() {
+    let mut w = Window::empty();
+    w.rt.state.rail = true;
+    (w.rt.state.glides, w.rt.state.unheard) = (true, true);
+    w.rt.state.open_path(&pdf("freeculture.pdf"));
+    w.until("the thumbnails", |s| {
+        s.doc.as_ref().is_some_and(|d| d.thumbs.len() >= 3)
+    });
+    for (x, is_side) in [(80.0, true), (600.0, false)] {
+        let shift = |w: &Window| {
+            let s = &w.rt.state;
+            [&s.glide, &s.side_glide][usize::from(is_side)].shift.get()[1]
+        };
+        w.rt.pointer_move(x, 400.0);
+        let mut most = 0.0_f32;
+        for by in crate::glide::tests::FINGERS
+            .iter()
+            .chain(crate::glide::tests::COASTING)
+        {
+            let event = WheelEvent::new(0.0, *by).at(x, 400.0).precise(true);
+            w.rt.wheel_event(event);
+            w.frames(1);
+            most = most.max(shift(&w));
+        }
+        assert!(most > 20.0, "{is_side} {most}");
+        w.frames(60);
+        assert_eq!(shift(&w), 0.0);
+        assert!(!w.rt.state.glide.is_active() && !w.rt.state.side_glide.is_active());
+        // Then it scrolls on as usual.
+        w.rt.wheel_event(WheelEvent::new(0.0, -50.0).at(x, 400.0).precise(true));
+        w.frames(1);
+        let s = &w.rt.state;
+        assert_eq!(
+            [s.offset[1], s.thumbs_scroll[0]][usize::from(is_side)],
+            50.0
+        );
+        w.frames(20);
+    }
+}
